@@ -117,7 +117,7 @@ Key fields:
 | Section | Fields |
 |---------|--------|
 | `audio` | `input_device`, `virtual_mic_output`, `virtual_cable_input`, `output_device`, `ring_capacity` |
-| `languages` | `source`, `target` |
+| `languages` | `source`, `target` (default **es→en**: you speak Spanish, call hears English; inbound is reversed) |
 | `providers` | `stt` (`dummy`/`http`/`whisper-local`), `translator` (`dummy`/`http`/`ollama`), `tts` (`dummy`/`piper`/`http`) |
 | `vad` | `energy_threshold`, `hangover_ms`, `frame_ms`, `preroll_ms`, `adaptive`, `adaptive_ratio`, `noise_alpha` |
 | `ducking` | `factor`, `mute_original`, `pass_through_original` |
@@ -154,16 +154,28 @@ Example provider wiring:
 3. Set VoxBridge `virtual_mic_output` / `virtual_cable_input` to the BlackHole device names from `voxbridge devices`.
 4. In Slack/Teams, select BlackHole (or the multi-output) as microphone / speaker as appropriate.
 
-### Windows (VB-Cable)
+### Windows (VB-Cable) — automated
 
-1. Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/).
-2. Optionally install a second cable (VB-Cable A/B or VoiceMeeter) so outbound and inbound stay isolated.
-3. Set VoxBridge outputs/inputs to `CABLE Input` / `CABLE Output` names shown by `voxbridge devices`.
-4. In Slack or Microsoft Teams → Settings → Devices, choose the virtual cable as microphone; keep headphones as the physical output driven by VoxBridge inbound.
+```bash
+voxbridge setup-audio --config voxbridge.toml --override-mic
+```
+
+This will:
+
+1. Detect VB-Cable, or download/launch the official [VB-Audio Cable](https://vb-audio.com/Cable/) installer (accept UAC).
+2. Patch `voxbridge.toml` with your **physical headset/mic** as input/output and `CABLE Input` / `CABLE Output` as the virtual bridge.
+3. With `--override-mic` (or the GUI toggle), set the Windows **default recording** device to `CABLE Output` so Slack/Teams/Discord use translated audio when set to “Default”. Playback (headset speakers) is left alone.
+
+In the GUI: **Install VB-Cable + configure** and **Route Slack/Teams through VoxBridge**.
+
+**Headset:** yes — speak/listen on the headset; only the *call app microphone* is overridden to the cable.
+
+Manual fallback: install from [vb-audio.com/Cable](https://vb-audio.com/Cable/), then `voxbridge devices` and edit names by hand.
 
 ### Slack / Microsoft Teams tips
 
 - Prefer **outbound-only** first to validate that the call hears translated TTS.
+- After enabling call override, set Slack/Teams mic to **Default device** (or explicitly `CABLE Output`).
 - Disable platform noise suppression / “enhanced” audio processing if it eats the virtual mic.
 - Keep outbound and inbound virtual devices **different** to avoid feedback loops.
 
@@ -174,6 +186,8 @@ voxbridge devices
 voxbridge init-config [--path voxbridge.toml]
 voxbridge doctor [--config voxbridge.toml]
 voxbridge setup-local [--config voxbridge.toml]
+voxbridge setup-audio [--config voxbridge.toml] [--override-mic]
+voxbridge call-override [--action toggle|on|off]
 voxbridge gui [--config voxbridge.toml]
 voxbridge run --config voxbridge.toml [--mode bidirectional|outbound-only|inbound-only] [--subtitle-log subs.jsonl]
 ```

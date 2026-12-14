@@ -47,6 +47,77 @@ impl BridgeHandles {
 /// the speech pipeline.
 pub struct AudioBridge;
 
+/// Play a loud sine tone to an output device (e.g. CABLE Input) for routing checks.
+///
+/// Slack/Teams should show speaking indicators if their mic is the matching cable output.
+pub fn play_test_tone(output_name: Option<&str>, seconds: f32, freq_hz: f32) -> Result<()> {
+    let host = cpal::default_host();
+    let (device, supported) = resolve_output_device(&host, output_name)?;
+    let sample_format = supported.sample_format();
+    let config = stream_config_from_supported(&supported);
+    let channels = config.channels as usize;
+    let sample_rate = config.sample_rate.0;
+    let device_label = device.name().unwrap_or_else(|_| "<unknown>".into());
+
+    tracing::info!(
+        device = %device_label,
+        sample_rate,
+        channels,
+        seconds,
+        freq_hz,
+        "playing cable test tone"
+    );
+
+    let total_frames = (sample_rate as f32 * seconds.max(0.1)) as usize;
+    let mut frame: usize = 0;
+    let err_fn = |err| tracing::error!(error = %err, "test tone stream error");
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_output_stream(
+            &config,
+            move |data: &mut [f32], _| {
+                for frame_samples in data.chunks_mut(channels) {
+                    let t = frame as f32 / sample_rate as f32;
+                    let sample = (2.0 * std::f32::consts::PI * freq_hz * t).sin() * 0.7;
+                    for s in frame_samples.iter_mut() {
+                        *s = sample;
+                    }
+                    frame += 1;
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        SampleFormat::I16 => device.build_output_stream(
+            &config,
+            move |data: &mut [i16], _| {
+                for frame_samples in data.chunks_mut(channels) {
+                    let t = frame as f32 / sample_rate as f32;
+                    let sample =
+                        ((2.0 * std::f32::consts::PI * freq_hz * t).sin() * 0.7 * i16::MAX as f32)
+                            as i16;
+                    for s in frame_samples.iter_mut() {
+                        *s = sample;
+                    }
+                    frame += 1;
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        other => bail!("unsupported test-tone format: {other:?}"),
+    };
+
+    stream.play()?;
+    let sleep_ms = ((total_frames as f32 / sample_rate as f32) * 1000.0) as u64 + 200;
+    thread::sleep(Duration::from_millis(sleep_ms));
+    drop(stream);
+    println!(
+        "Played {seconds:.1}s @ {freq_hz} Hz → {device_label}. If Slack mic is CABLE Output, speaking waves should appear."
+    );
+    Ok(())
+}
+
 impl AudioBridge {
     /// Start capture from an input device into a Tokio `mpsc` of 16 kHz mono chunks.
     pub fn start_capture(

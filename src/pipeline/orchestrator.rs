@@ -59,6 +59,18 @@ pub enum PipelineEvent {
         tts_ms: u128,
         total_ms: u128,
     },
+    /// Surface pipeline failures in the GUI live feed.
+    Error {
+        direction: PipelineDirection,
+        message: String,
+    },
+    /// Timed stage marker for Live feed / console (speech → STT → MT → TTS → sent).
+    Stage {
+        direction: PipelineDirection,
+        stage: String,
+        detail: String,
+        elapsed_ms: u128,
+    },
 }
 
 /// Runs one independent speech pipeline (outbound or inbound).
@@ -85,6 +97,8 @@ pub struct PipelineOrchestrator {
     controls: FeatureControls,
     output_gain: f32,
     soft_limiter: bool,
+    /// When true, outbound mic audio is forwarded live to the virtual cable.
+    mic_passthrough: bool,
 }
 
 impl PipelineOrchestrator {
@@ -142,6 +156,7 @@ impl PipelineOrchestrator {
             controls,
             output_gain: config.audio.output_gain,
             soft_limiter: config.audio.soft_limiter,
+            mic_passthrough: config.audio.mic_passthrough,
         })
     }
 
@@ -177,6 +192,26 @@ impl PipelineOrchestrator {
 
         let blocked = self.capture_blocked();
 
+        // Live mic → virtual cable (used while TTS is dummy / mic_passthrough).
+        // This is what makes Slack hear *your voice* through CABLE during routing tests.
+        let mut passthrough_pcm = None;
+        if self.mic_passthrough
+            && self.direction == PipelineDirection::Outbound
+            && self.controls.audio_translation()
+            && !blocked
+            && !chunk.samples.is_empty()
+        {
+            let mut samples = chunk.samples.clone();
+            let rms = {
+                let sum: f32 = samples.iter().map(|s| s * s).sum();
+                (sum / samples.len() as f32).sqrt()
+            };
+            if rms > 0.004 {
+                apply_gain_and_limit(&mut samples, self.output_gain * 1.8, self.soft_limiter);
+                passthrough_pcm = Some(samples);
+            }
+        }
+
         for frame in self.frames.push(&chunk.samples) {
             if blocked {
                 // Swallow speech while the opposite side's TTS is playing.
@@ -201,6 +236,16 @@ impl PipelineOrchestrator {
                         self.utterance.extend_from_slice(&head);
                         self.utterance_started = Some(Instant::now());
                         self.set_speaking(true);
+                        tracing::info!(
+                            direction = self.direction.as_str(),
+                            "1/4 speaking detected (listening…)"
+                        );
+                        let _ = events.send(PipelineEvent::Stage {
+                            direction: self.direction,
+                            stage: "1 speaking".into(),
+                            detail: "listening…".into(),
+                            elapsed_ms: 0,
+                        });
                     }
                     self.utterance.extend_from_slice(&frame);
                     self.was_active = true;
@@ -214,18 +259,46 @@ impl PipelineOrchestrator {
                 }
                 VadDecision::Silence => {
                     if self.was_active && !self.utterance.is_empty() {
+                        let spoke_ms = self
+                            .utterance_started
+                            .map(|t| t.elapsed().as_millis())
+                            .unwrap_or(0);
+                        // Ignore twitchy VAD (spoke_ms≈0) and require a real pause after speech.
+                        const MIN_SPEECH_MS: u128 = 550;
+                        if spoke_ms < MIN_SPEECH_MS {
+                            self.vad.bump_hangover();
+                            self.utterance.extend_from_slice(&frame);
+                            continue;
+                        }
+                        tracing::info!(
+                            direction = self.direction.as_str(),
+                            spoke_ms,
+                            "1/4 speech ended → starting STT/MT/TTS"
+                        );
+                        let _ = events.send(PipelineEvent::Stage {
+                            direction: self.direction,
+                            stage: "1 speech ended".into(),
+                            detail: format!("spoke {spoke_ms} ms, processing…"),
+                            elapsed_ms: spoke_ms,
+                        });
                         if let Some(pcm) = self.flush_utterance(events).await? {
                             finished_pcm = Some(pcm);
                         }
+                        self.was_active = false;
+                        self.set_speaking(false);
                     } else {
                         self.preroll.push(&frame);
+                        self.was_active = false;
+                        self.set_speaking(false);
                     }
-                    self.was_active = false;
-                    self.set_speaking(false);
                 }
             }
         }
 
+        // Prefer live voice on the cable; skip stacking the dummy beep on top.
+        if let Some(live) = passthrough_pcm {
+            return Ok(Some(live));
+        }
         Ok(finished_pcm)
     }
 
@@ -300,17 +373,46 @@ impl PipelineOrchestrator {
         let total_start = Instant::now();
 
         let stt_start = Instant::now();
-        let transcript = self.stt.transcribe(&pcm, &self.source_lang).await?;
+        let transcript = match self.stt.transcribe(&pcm, &self.source_lang).await {
+            Ok(t) => t,
+            Err(err) => {
+                let message = format!("STT failed: {err:#}");
+                tracing::error!(direction = self.direction.as_str(), %message);
+                let _ = events.send(PipelineEvent::Error {
+                    direction: self.direction,
+                    message,
+                });
+                return Ok(None);
+            }
+        };
         let stt_ms = stt_start.elapsed().as_millis();
 
         let text = transcript.text.trim().to_string();
         if text.is_empty() {
-            tracing::debug!(
-                direction = self.direction.as_str(),
-                "skipping empty transcript"
+            let message = format!(
+                "STT empty ({} ms audio) — speak louder/longer, then pause",
+                (pcm.len() as f32 / 16.0).round() as u32
             );
+            tracing::warn!(direction = self.direction.as_str(), %message);
+            let _ = events.send(PipelineEvent::Error {
+                direction: self.direction,
+                message,
+            });
             return Ok(None);
         }
+
+        tracing::info!(
+            direction = self.direction.as_str(),
+            stt_ms,
+            transcript = %text,
+            "2/4 STT heard"
+        );
+        let _ = events.send(PipelineEvent::Stage {
+            direction: self.direction,
+            stage: "2 STT".into(),
+            detail: format!("\"{text}\" ({stt_ms} ms)"),
+            elapsed_ms: stt_ms,
+        });
 
         let want_notes = self.controls.notes();
         let want_notes_tr = want_notes && self.controls.notes_translation();
@@ -329,12 +431,22 @@ impl PipelineOrchestrator {
         let mut translated = String::new();
         if need_translate {
             let tr_start = Instant::now();
-            translated = self
+            translated = match self
                 .translator
                 .translate(&text, &self.source_lang, &self.target_lang)
-                .await?
-                .trim()
-                .to_string();
+                .await
+            {
+                Ok(t) => t.trim().to_string(),
+                Err(err) => {
+                    let message = format!("Translation failed: {err:#}");
+                    tracing::error!(direction = self.direction.as_str(), %message);
+                    let _ = events.send(PipelineEvent::Error {
+                        direction: self.direction,
+                        message,
+                    });
+                    String::new()
+                }
+            };
             translate_ms = tr_start.elapsed().as_millis();
 
             if translated.is_empty() {
@@ -342,23 +454,49 @@ impl PipelineOrchestrator {
                     direction = self.direction.as_str(),
                     "skipping empty translation"
                 );
-                // Still keep the original transcript event for notes without translation.
                 if !want_audio && !want_subs && !want_notes_tr {
                     return Ok(None);
                 }
-            } else if want_notes_tr || want_subs || want_audio {
-                let _ = events.send(PipelineEvent::Translation {
+            } else {
+                tracing::info!(
+                    direction = self.direction.as_str(),
+                    translate_ms,
+                    transcript = %text,
+                    translation = %translated,
+                    "3/4 translated"
+                );
+                let _ = events.send(PipelineEvent::Stage {
                     direction: self.direction,
-                    text: translated.clone(),
+                    stage: "3 translate".into(),
+                    detail: format!("\"{text}\" → \"{translated}\" ({translate_ms} ms)"),
+                    elapsed_ms: translate_ms,
                 });
+                if want_notes_tr || want_subs || want_audio {
+                    let _ = events.send(PipelineEvent::Translation {
+                        direction: self.direction,
+                        text: translated.clone(),
+                    });
+                }
             }
         }
 
         let mut tts_ms = 0u128;
         let mut out_pcm = None;
-        if want_audio && !translated.is_empty() {
+        // Live passthrough already feeds the cable; skip dummy/TTS beep to avoid double audio.
+        if want_audio && !translated.is_empty() && !self.mic_passthrough {
             let tts_start = Instant::now();
-            let mut audio = self.tts.synthesize(&translated, &self.target_lang).await?;
+            let mut audio = match self.tts.synthesize(&translated, &self.target_lang).await {
+                Ok(a) => a,
+                Err(err) => {
+                    let message = format!("TTS failed: {err:#}");
+                    tracing::error!(direction = self.direction.as_str(), %message);
+                    let _ = events.send(PipelineEvent::Error {
+                        direction: self.direction,
+                        message,
+                    });
+                    return Ok(None);
+                }
+            };
             tts_ms = tts_start.elapsed().as_millis();
 
             apply_gain_and_limit(&mut audio.samples, self.output_gain, self.soft_limiter);
@@ -371,6 +509,19 @@ impl PipelineOrchestrator {
                 PipelineDirection::Inbound => self.echo_gate.notify_inbound_tts(tts_duration),
             }
             out_pcm = Some(audio.samples);
+
+            tracing::info!(
+                direction = self.direction.as_str(),
+                tts_ms,
+                translation = %translated,
+                "4/4 TTS sent to virtual mic (Slack)"
+            );
+            let _ = events.send(PipelineEvent::Stage {
+                direction: self.direction,
+                stage: "4 sent".into(),
+                detail: format!("TTS \"{translated}\" → cable ({tts_ms} ms)"),
+                elapsed_ms: tts_ms,
+            });
         }
 
         let total_ms = total_start.elapsed().as_millis();
@@ -382,12 +533,9 @@ impl PipelineOrchestrator {
             translate_ms,
             tts_ms,
             total_ms,
-            audio = want_audio,
-            notes = want_notes,
-            subtitles = want_subs,
             transcript = %text,
             translation = %translated,
-            "pipeline utterance completed"
+            "done — speak={vad_ms}ms | stt={stt_ms}ms | mt={translate_ms}ms | tts={tts_ms}ms | after-pause={total_ms}ms"
         );
 
         let _ = events.send(PipelineEvent::Latency {

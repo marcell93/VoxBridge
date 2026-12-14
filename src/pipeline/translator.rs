@@ -45,7 +45,10 @@ impl HttpTranslator {
             || endpoint.contains(":11434")
             || endpoint.contains("/api/chat");
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(90))
+                .build()
+                .context("build translator HTTP client")?,
             endpoint,
             api_key: providers.translator_api_key.clone(),
             model,
@@ -64,9 +67,9 @@ fn translation_system_prompt(model: &str, source: &str, target: &str) -> String 
     } else {
         format!(
             "You are a precise real-time speech translation engine. \
-             Translate from {source} to {target}. \
-             Return only the spoken translation, with no quotes or commentary. \
-             Keep punctuation natural for text-to-speech."
+             Always translate from {source} into {target}, even for short greetings \
+             (e.g. hola→hello, gracias→thank you). Never leave the text in {source}. \
+             Return only the translation, with no quotes or commentary."
         )
     }
 }
@@ -120,17 +123,26 @@ impl Translator for HttpTranslator {
         let system = translation_system_prompt(&self.model, source, target);
 
         if self.ollama_style {
-            // Short context keeps resident RAM near the weight size for live speech.
+            // Live-call tuning: tiny context, hard cap on tokens, keep model hot,
+            // and disable Qwen3 "thinking" (it was adding ~10–18s per utterance).
+            let user_text = if self.model.contains("qwen3") {
+                format!("/no_think\n{text}")
+            } else {
+                text.to_string()
+            };
             let body = json!({
                 "model": self.model,
                 "stream": false,
+                "keep_alive": "30m",
+                "think": false,
                 "options": {
                     "temperature": 0.0,
-                    "num_ctx": 1024
+                    "num_ctx": 256,
+                    "num_predict": 80,
                 },
                 "messages": [
                     {"role": "system", "content": system},
-                    {"role": "user", "content": text},
+                    {"role": "user", "content": user_text},
                 ]
             });
             let resp = self

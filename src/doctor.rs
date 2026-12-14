@@ -128,6 +128,27 @@ pub fn run_doctor(config_path: Option<&Path>) -> Result<Vec<DoctorCheck>> {
         }),
     }
 
+    match crate::audio::windows_routing::cable_status() {
+        Ok(cable) => checks.push(DoctorCheck {
+            name: "vb_cable".into(),
+            ok: cable.installed,
+            detail: if cable.installed {
+                format!(
+                    "detected (override={}, capture={:?})",
+                    cable.override_active, cable.capture_name
+                )
+            } else {
+                "not detected — run `voxbridge setup-audio` (Windows) or install a virtual cable"
+                    .into()
+            },
+        }),
+        Err(err) => checks.push(DoctorCheck {
+            name: "vb_cable".into(),
+            ok: false,
+            detail: err.to_string(),
+        }),
+    }
+
     Ok(checks)
 }
 

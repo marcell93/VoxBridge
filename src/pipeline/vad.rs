@@ -82,6 +82,12 @@ impl EnergyVad {
         self.noise_floor
     }
 
+    /// Re-arm hangover so a brief energy dip does not end the utterance early.
+    pub fn bump_hangover(&mut self) {
+        self.hangover_remaining = self.hangover_frames;
+        self.active = true;
+    }
+
     /// Compute RMS energy of a frame.
     pub fn rms(samples: &[f32]) -> f32 {
         if samples.is_empty() {

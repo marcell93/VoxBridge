@@ -46,7 +46,10 @@ impl HttpWhisperStt {
             .clone()
             .context("stt_endpoint is required for http STT")?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .context("build STT HTTP client")?,
             endpoint,
             api_key: providers.stt_api_key.clone(),
         })

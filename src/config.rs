@@ -62,6 +62,10 @@ pub struct AudioConfig {
     /// Soft-limit TTS peaks with tanh when true.
     #[serde(default = "default_true")]
     pub soft_limiter: bool,
+    /// Live-wire physical mic → virtual cable (Slack hears your voice while testing).
+    /// Turn off when using real TTS translation output.
+    #[serde(default)]
+    pub mic_passthrough: bool,
 }
 
 fn default_output_gain() -> f32 {
@@ -278,10 +282,13 @@ impl Default for Config {
                 ring_capacity: DEFAULT_RING_CAPACITY,
                 output_gain: default_output_gain(),
                 soft_limiter: true,
+                mic_passthrough: false,
             },
             languages: LanguageConfig {
-                source: "en".into(),
-                target: "es".into(),
+                // Default product UX: you speak Spanish; the call hears English
+                // (inbound swaps automatically: they speak English → you hear Spanish).
+                source: "es".into(),
+                target: "en".into(),
             },
             providers: ProviderConfig {
                 stt: "dummy".into(),
@@ -458,8 +465,8 @@ mod tests {
             .to_toml_string()
             .expect("serialize default");
         let parsed = Config::parse_toml(&toml).expect("parse default");
-        assert_eq!(parsed.languages.source, "en");
-        assert_eq!(parsed.languages.target, "es");
+        assert_eq!(parsed.languages.source, "es");
+        assert_eq!(parsed.languages.target, "en");
         assert_eq!(parsed.providers.stt, "dummy");
         assert_eq!(parsed.audio.sample_rate, PIPELINE_SAMPLE_RATE);
     }

@@ -185,14 +185,41 @@ impl BridgeSession {
         })
     }
 
-    /// Request cooperative shutdown of audio drain threads and wait for workers.
-    pub async fn shutdown(mut self) {
+    /// Stop audio on the calling thread (cpal `Stream` is `!Send` on Windows),
+    /// then return a handle that can wait for Tokio workers on a background thread.
+    pub fn prepare_shutdown(mut self) -> ShutdownPending {
         self.controls.set_master(false);
         self.running.store(false, Ordering::SeqCst);
         self.events_tx.take();
+        // Must drop streams on the thread that created them.
         self._streams.clear();
+        ShutdownPending {
+            workers: std::mem::take(&mut self.workers),
+        }
+    }
+
+    /// Full shutdown for CLI paths (same thread / async context).
+    pub async fn shutdown(self) {
+        self.prepare_shutdown().wait().await;
+    }
+}
+
+/// Tokio worker cleanup that is `Send` (no cpal streams).
+pub struct ShutdownPending {
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ShutdownPending {
+    pub async fn wait(mut self) {
         for w in self.workers.drain(..) {
-            let _ = w.await;
+            let abort = w.abort_handle();
+            tokio::select! {
+                _ = w => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                    tracing::warn!("pipeline worker did not exit in time; aborting");
+                    abort.abort();
+                }
+            }
         }
     }
 }

@@ -12,7 +12,11 @@ use voxbridge::doctor::{print_doctor_report, run_doctor};
 use voxbridge::pipeline::subtitles::format_partial;
 use voxbridge::pipeline::PipelineEvent;
 use voxbridge::session::{BridgeSession, SessionMode};
+use voxbridge::audio::windows_routing::{
+    disable_call_mic_override, enable_call_mic_override, toggle_call_mic_override,
+};
 use voxbridge::bench_translate::run_bench_translate;
+use voxbridge::setup_audio::run_setup_audio;
 use voxbridge::setup_local::run_setup_local;
 
 #[derive(Debug, Parser)]
@@ -49,6 +53,31 @@ enum Commands {
         /// Optional config to validate alongside setup advice.
         #[arg(long, default_value = "voxbridge.toml")]
         config: PathBuf,
+    },
+    /// Install/detect VB-Cable, patch device names, optionally override Windows mic for Slack/Teams.
+    SetupAudio {
+        /// Config to patch with physical headset + CABLE device names.
+        #[arg(long, default_value = "voxbridge.toml")]
+        config: PathBuf,
+        /// After setup, set Windows default recording device to CABLE Output.
+        #[arg(long)]
+        override_mic: bool,
+    },
+    /// Toggle / set Windows default mic to VB-Cable so Slack/Teams use translated audio.
+    CallOverride {
+        #[arg(long, value_enum, default_value_t = OverrideAction::Toggle)]
+        action: OverrideAction,
+    },
+    /// Play a loud tone into the virtual cable (CABLE Input) to verify Slack/Teams hear it.
+    TestTone {
+        #[arg(long, default_value = "voxbridge.toml")]
+        config: PathBuf,
+        /// Tone duration in seconds.
+        #[arg(long, default_value_t = 4.0)]
+        seconds: f32,
+        /// Frequency in Hz.
+        #[arg(long, default_value_t = 880.0)]
+        freq: f32,
     },
     /// Benchmark free local translators near the ~3.5 GB RAM budget.
     BenchTranslate {
@@ -92,6 +121,13 @@ enum RunMode {
     InboundOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OverrideAction {
+    Toggle,
+    On,
+    Off,
+}
+
 impl From<RunMode> for SessionMode {
     fn from(value: RunMode) -> Self {
         match value {
@@ -112,6 +148,16 @@ async fn main() -> ExitCode {
         Commands::InitConfig { path } => cmd_init_config(path),
         Commands::Doctor { config } => cmd_doctor(config),
         Commands::SetupLocal { config } => cmd_setup_local(config),
+        Commands::SetupAudio {
+            config,
+            override_mic,
+        } => run_setup_audio(&config, override_mic),
+        Commands::CallOverride { action } => cmd_call_override(action),
+        Commands::TestTone {
+            config,
+            seconds,
+            freq,
+        } => cmd_test_tone(config, seconds, freq),
         Commands::BenchTranslate {
             models,
             endpoint,
@@ -223,6 +269,38 @@ fn cmd_setup_local(config: PathBuf) -> Result<()> {
     run_setup_local(path)
 }
 
+fn cmd_call_override(action: OverrideAction) -> Result<()> {
+    let status = match action {
+        OverrideAction::Toggle => toggle_call_mic_override()?,
+        OverrideAction::On => enable_call_mic_override()?,
+        OverrideAction::Off => disable_call_mic_override()?,
+    };
+    println!(
+        "call override active={} cable_installed={} capture={:?}",
+        status.override_active, status.installed, status.capture_name
+    );
+    if status.override_active {
+        println!("Slack/Teams: set microphone to Default device (or CABLE Output).");
+        println!("Headset speakers stay as Windows playback — only the call mic is overridden.");
+    }
+    Ok(())
+}
+
+fn cmd_test_tone(config: PathBuf, seconds: f32, freq: f32) -> Result<()> {
+    let output = if config.exists() {
+        let cfg = Config::load(&config)?;
+        cfg.audio.virtual_mic_output
+    } else {
+        None
+    };
+    let name = output
+        .as_deref()
+        .unwrap_or("CABLE Input (VB-Audio Virtual Cable)");
+    println!("Playing test tone to: {name}");
+    println!("In Slack, keep mic on CABLE Output and watch for speaking waves…");
+    voxbridge::audio::play_test_tone(Some(name), seconds, freq)
+}
+
 #[cfg(feature = "gui")]
 fn cmd_gui(config: PathBuf) -> Result<()> {
     // egui owns the main thread; Tokio runs inside the app for session I/O.
@@ -286,6 +364,20 @@ async fn cmd_run(
                         translate_ms,
                         tts_ms,
                         total_ms
+                    );
+                }
+                PipelineEvent::Error { direction, message } => {
+                    eprintln!("[{}] ERR: {message}", direction.as_str());
+                }
+                PipelineEvent::Stage {
+                    direction,
+                    stage,
+                    detail,
+                    elapsed_ms,
+                } => {
+                    println!(
+                        "[{}] {stage}: {detail} ({elapsed_ms} ms)",
+                        direction.as_str()
                     );
                 }
             }

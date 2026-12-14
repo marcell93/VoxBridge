@@ -12,8 +12,8 @@ rust-version = "1.74"
 
 [features]
 default = ["gui"]
-# Desktop control panel (Start/Stop + feature toggles).
-gui = ["dep:eframe", "dep:egui"]
+# Desktop control panel (Start/Stop + feature toggles + system tray).
+gui = ["dep:eframe", "dep:egui", "dep:tray-icon"]
 # Optional local Whisper STT via whisper-rs (heavy native dependency).
 whisper-local = ["dep:whisper-rs"]
 
@@ -34,6 +34,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 async-trait = "0.1"
 eframe = { version = "0.31", optional = true, default-features = true }
 egui = { version = "0.31", optional = true }
+tray-icon = { version = "0.19", optional = true }
 
 # Optional heavy backends
 whisper-rs = { version = "0.13", optional = true }

@@ -9,6 +9,7 @@ pub mod error;
 pub mod notes;
 pub mod pipeline;
 pub mod session;
+pub mod setup_audio;
 pub mod setup_local;
 
 #[cfg(feature = "gui")]

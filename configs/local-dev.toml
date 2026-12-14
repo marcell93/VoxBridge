@@ -5,28 +5,22 @@
 # Qwen3.5 35B-A3B is fast (3B active) but still needs ~22 GB on disk/RAM.
 
 [audio]
-input_device = null
-virtual_mic_output = null
-virtual_cable_input = null
-output_device = null
 sample_rate = 16000
 ring_capacity = 32000
 output_gain = 1.0
 soft_limiter = true
 
 [languages]
-source = "en"
-target = "es"
+source = "es"
+target = "en"
 
 [providers]
 # Start with dummy STT while validating virtual-cable routing, then switch to http Whisper.
 stt = "dummy"
 stt_endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
-stt_api_key = null
 
 translator = "ollama"
 translator_endpoint = "http://127.0.0.1:11434/api/chat"
-translator_api_key = null
 # Recommended for 8–16 GB machines:
 translator_model = "translategemma:4b"
 # Better quality if you have ~16 GB free for the model:
@@ -36,8 +30,6 @@ translator_model = "translategemma:4b"
 
 tts = "dummy"
 piper_bin = "piper"
-piper_model = null
-tts_endpoint = null
 
 [vad]
 energy_threshold = 0.02

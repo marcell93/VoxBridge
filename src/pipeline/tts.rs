@@ -53,7 +53,8 @@ impl TextToSpeech for DummyTts {
         for i in 0..n {
             let t = i as f32 / self.sample_rate as f32;
             let envelope = if i < 200 || i + 200 > n { 0.2 } else { 1.0 };
-            samples.push((2.0 * std::f32::consts::PI * freq * t).sin() * 0.15 * envelope);
+            // Loud enough for Slack/Teams speaking indicators on virtual cables.
+            samples.push((2.0 * std::f32::consts::PI * freq * t).sin() * 0.55 * envelope);
         }
         Ok(SynthesizedAudio {
             samples,
@@ -67,6 +68,7 @@ pub struct PiperTts {
     bin: String,
     model: String,
     sample_rate: u32,
+    native_sample_rate: u32,
 }
 
 impl PiperTts {
@@ -79,12 +81,24 @@ impl PiperTts {
             .piper_model
             .clone()
             .context("piper_model is required for piper TTS")?;
+        let native_sample_rate = read_piper_sample_rate(&model).unwrap_or(22_050);
         Ok(Self {
             bin,
             model,
             sample_rate: PIPELINE_SAMPLE_RATE,
+            native_sample_rate,
         })
     }
+}
+
+fn read_piper_sample_rate(model_path: &str) -> Option<u32> {
+    let json_path = format!("{model_path}.json");
+    let raw = std::fs::read_to_string(json_path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("audio")
+        .and_then(|a| a.get("sample_rate"))
+        .and_then(|s| s.as_u64())
+        .map(|n| n as u32)
 }
 
 #[async_trait]
@@ -118,7 +132,15 @@ impl TextToSpeech for PiperTts {
             bail!("piper exited with {}: {err}", output.status);
         }
 
-        let samples = i16_le_bytes_to_f32(&output.stdout);
+        let native = i16_le_bytes_to_f32(&output.stdout);
+        // Piper voices are typically 22050 Hz; pipeline playback expects 16 kHz mono.
+        let piper_hz = self.native_sample_rate;
+        let samples = if piper_hz == self.sample_rate {
+            native
+        } else {
+            crate::audio::bridge::downmix_and_resample(&native, 1, piper_hz, self.sample_rate)
+                .context("resample piper output to pipeline rate")?
+        };
         Ok(SynthesizedAudio {
             samples,
             sample_rate: self.sample_rate,
@@ -139,7 +161,10 @@ impl HttpTts {
             .clone()
             .context("tts_endpoint is required for http TTS")?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .context("build TTS HTTP client")?,
             endpoint,
         })
     }
@@ -159,10 +184,17 @@ impl TextToSpeech for HttpTts {
             .context("TTS HTTP non-success")?;
 
         let bytes = resp.bytes().await.context("read TTS body")?;
-        let samples = if bytes.starts_with(b"RIFF") {
-            decode_wav_pcm_f32(&bytes)?
+        let (native, native_hz) = if bytes.starts_with(b"RIFF") {
+            decode_wav_pcm_f32_with_rate(&bytes)?
         } else {
-            i16_le_bytes_to_f32(&bytes)
+            // Assume Piper-native 22050 when raw PCM is returned.
+            (i16_le_bytes_to_f32(&bytes), 22_050)
+        };
+        let samples = if native_hz == PIPELINE_SAMPLE_RATE {
+            native
+        } else {
+            crate::audio::bridge::downmix_and_resample(&native, 1, native_hz, PIPELINE_SAMPLE_RATE)
+                .context("resample HTTP TTS to pipeline rate")?
         };
         Ok(SynthesizedAudio {
             samples,
@@ -191,19 +223,22 @@ fn i16_le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn decode_wav_pcm_f32(bytes: &[u8]) -> Result<Vec<f32>> {
+fn decode_wav_pcm_f32_with_rate(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     if bytes.len() < 44 {
         bail!("WAV too short");
     }
-    // Minimal PCM WAV: find "data" chunk.
+    let mut sample_rate = 22_050u32;
     let mut i = 12usize;
     while i + 8 <= bytes.len() {
         let id = &bytes[i..i + 4];
         let size = u32::from_le_bytes(bytes[i + 4..i + 8].try_into()?) as usize;
         i += 8;
+        if id == b"fmt " && size >= 16 && i + 16 <= bytes.len() {
+            sample_rate = u32::from_le_bytes(bytes[i + 4..i + 8].try_into()?);
+        }
         if id == b"data" {
             let end = (i + size).min(bytes.len());
-            return Ok(i16_le_bytes_to_f32(&bytes[i..end]));
+            return Ok((i16_le_bytes_to_f32(&bytes[i..end]), sample_rate.max(1)));
         }
         i += size;
     }

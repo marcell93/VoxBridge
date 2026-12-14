@@ -113,6 +113,35 @@ impl SubtitleLog {
                 total_ms: Some(*total_ms),
                 partial: false,
             },
+            PipelineEvent::Error { direction, message } => SubtitleRecord {
+                ts_ms,
+                kind: "error",
+                direction: direction.as_str(),
+                text: Some(message.as_str()),
+                vad_ms: None,
+                stt_ms: None,
+                translate_ms: None,
+                tts_ms: None,
+                total_ms: None,
+                partial: false,
+            },
+            PipelineEvent::Stage {
+                direction,
+                detail,
+                elapsed_ms,
+                ..
+            } => SubtitleRecord {
+                ts_ms,
+                kind: "stage",
+                direction: direction.as_str(),
+                text: Some(detail.as_str()),
+                vad_ms: None,
+                stt_ms: None,
+                translate_ms: None,
+                tts_ms: None,
+                total_ms: Some(*elapsed_ms),
+                partial: false,
+            },
         };
 
         serde_json::to_writer(&mut self.file, &record).context("serialize subtitle record")?;
