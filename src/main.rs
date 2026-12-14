@@ -1,0 +1,243 @@
+//! VoxBridge CLI — real-time bidirectional speech-to-speech translation bridge.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use tracing_subscriber::EnvFilter;
+use voxbridge::audio::devices::{list_devices, DeviceInfo, DeviceKind};
+use voxbridge::config::Config;
+use voxbridge::doctor::{print_doctor_report, run_doctor};
+use voxbridge::pipeline::subtitles::format_partial;
+use voxbridge::pipeline::PipelineEvent;
+use voxbridge::session::{BridgeSession, SessionMode};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "voxbridge",
+    version,
+    about = "Real-time bidirectional speech-to-speech translation bridge",
+    long_about = "Bridge physical/virtual audio devices to translate voice live \
+                  in Slack, Microsoft Teams, Discord, or Zoom calls."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// List available audio input and output devices.
+    Devices,
+    /// Write an example `voxbridge.toml` configuration file.
+    InitConfig {
+        /// Output path for the example config.
+        #[arg(long, default_value = "voxbridge.toml")]
+        path: PathBuf,
+    },
+    /// Diagnose audio devices, config, and optional binaries.
+    Doctor {
+        /// Optional config to validate.
+        #[arg(long, default_value = "voxbridge.toml")]
+        config: PathBuf,
+    },
+    /// Start the bidirectional (or uni-directional) translation bridge.
+    Run {
+        /// Path to the TOML configuration file.
+        #[arg(long, default_value = "voxbridge.toml")]
+        config: PathBuf,
+        /// Which pipelines to enable.
+        #[arg(long, value_enum, default_value_t = RunMode::Bidirectional)]
+        mode: RunMode,
+        /// Optional JSONL subtitle log (overrides config.subtitle_log).
+        #[arg(long)]
+        subtitle_log: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RunMode {
+    Bidirectional,
+    #[value(name = "outbound-only")]
+    OutboundOnly,
+    #[value(name = "inbound-only")]
+    InboundOnly,
+}
+
+impl From<RunMode> for SessionMode {
+    fn from(value: RunMode) -> Self {
+        match value {
+            RunMode::Bidirectional => SessionMode::Bidirectional,
+            RunMode::OutboundOnly => SessionMode::OutboundOnly,
+            RunMode::InboundOnly => SessionMode::InboundOnly,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+    let cli = Cli::parse();
+
+    let result = match cli.command {
+        Commands::Devices => cmd_devices(),
+        Commands::InitConfig { path } => cmd_init_config(path),
+        Commands::Doctor { config } => cmd_doctor(config),
+        Commands::Run {
+            config,
+            mode,
+            subtitle_log,
+        } => cmd_run(config, mode, subtitle_log).await,
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            tracing::error!(error = %err, "command failed");
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,voxbridge=info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+}
+
+fn cmd_devices() -> Result<()> {
+    let devices = list_devices().context("failed to list audio devices")?;
+    if devices.is_empty() {
+        println!("No audio devices found.");
+        return Ok(());
+    }
+
+    println!("Input devices:");
+    for d in devices.iter().filter(|d| d.kind == DeviceKind::Input) {
+        print_device(d);
+    }
+    println!("\nOutput devices:");
+    for d in devices.iter().filter(|d| d.kind == DeviceKind::Output) {
+        print_device(d);
+    }
+    Ok(())
+}
+
+fn print_device(d: &DeviceInfo) {
+    let marker = if d.is_default { " *" } else { "" };
+    println!(
+        "  - {}{}  ({} Hz, {} ch, {})",
+        d.name, marker, d.sample_rate, d.channels, d.sample_format
+    );
+}
+
+fn cmd_init_config(path: PathBuf) -> Result<()> {
+    if path.exists() {
+        anyhow::bail!(
+            "refusing to overwrite existing file {}; remove it first or choose another --path",
+            path.display()
+        );
+    }
+    Config::write_example(&path)?;
+    println!("Wrote example configuration to {}", path.display());
+    println!("Edit device names using `voxbridge devices`, then run with `voxbridge run`.");
+    Ok(())
+}
+
+fn cmd_doctor(config: PathBuf) -> Result<()> {
+    let path = if config.exists() {
+        Some(config.as_path())
+    } else {
+        println!("note: {} not found — running device checks only", config.display());
+        None
+    };
+    let checks = run_doctor(path)?;
+    let ok = print_doctor_report(&checks);
+    if ok {
+        println!("doctor: all checks passed");
+        Ok(())
+    } else {
+        anyhow::bail!("doctor: one or more checks failed")
+    }
+}
+
+async fn cmd_run(
+    config_path: PathBuf,
+    mode: RunMode,
+    subtitle_log: Option<PathBuf>,
+) -> Result<()> {
+    let mut config = Config::load(&config_path)?;
+    if let Some(path) = subtitle_log {
+        config.subtitle_log = Some(path.display().to_string());
+    }
+
+    tracing::info!(
+        path = %config_path.display(),
+        mode = ?mode,
+        source = %config.languages.source,
+        target = %config.languages.target,
+        adaptive_vad = config.vad.adaptive,
+        echo_gate = config.echo_gate.enabled,
+        partials = config.pipeline.partial_transcripts,
+        "loaded configuration"
+    );
+
+    let show_console = config.output.console_subtitles;
+    let session = BridgeSession::start(config, mode.into())?;
+    let mut events_rx = session.subscribe();
+
+    let printer = tokio::spawn(async move {
+        if !show_console {
+            while events_rx.recv().await.is_ok() {}
+            return;
+        }
+        while let Ok(ev) = events_rx.recv().await {
+            match ev {
+                PipelineEvent::Transcript { direction, text } => {
+                    println!("[{}] STT: {text}", direction.as_str());
+                }
+                PipelineEvent::PartialTranscript { direction, text } => {
+                    println!("{}", format_partial(direction, &text));
+                }
+                PipelineEvent::Translation { direction, text } => {
+                    println!("[{}] TR : {text}", direction.as_str());
+                }
+                PipelineEvent::Latency {
+                    direction,
+                    vad_ms,
+                    stt_ms,
+                    translate_ms,
+                    tts_ms,
+                    total_ms,
+                } => {
+                    println!(
+                        "[{}] latency vad={}ms stt={}ms translate={}ms tts={}ms total={}ms",
+                        direction.as_str(),
+                        vad_ms,
+                        stt_ms,
+                        translate_ms,
+                        tts_ms,
+                        total_ms
+                    );
+                }
+            }
+        }
+    });
+
+    println!("VoxBridge is running. Press Ctrl+C to stop.");
+
+    tokio::signal::ctrl_c()
+        .await
+        .context("failed to listen for Ctrl+C")?;
+
+    tracing::info!("shutdown requested");
+    session.shutdown().await;
+    let _ = printer.await;
+
+    println!("VoxBridge stopped.");
+    Ok(())
+}

@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local config and secrets (keep example configs tracked)
+voxbridge.toml
+.env
+.env.*
+!.env.example
+
+# Audio / model caches
+*.wav
+*.pcm
+models/
+*.bin
+*.ggml
+*.onnx
+
+# Logs
+*.log
+logs/

@@ -1,0 +1,173 @@
+//! Bidirectional bridge session: wires audio devices to isolated pipelines.
+
+use crate::audio::mixer::spawn_ducking_mixer;
+use crate::audio::{AudioBridge, CapturedChunk};
+use crate::config::Config;
+use crate::pipeline::echo_gate::EchoGate;
+use crate::pipeline::subtitles::spawn_subtitle_logger;
+use crate::pipeline::{
+    spawn_inbound_pipeline_worker, spawn_pipeline_worker, PipelineDirection, PipelineEvent,
+};
+use anyhow::{Context, Result};
+use cpal::Stream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+/// Which pipelines a session should start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    Bidirectional,
+    OutboundOnly,
+    InboundOnly,
+}
+
+impl SessionMode {
+    pub fn outbound(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::OutboundOnly)
+    }
+
+    pub fn inbound(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::InboundOnly)
+    }
+}
+
+/// Running bridge: holds streams/workers until dropped or stopped.
+pub struct BridgeSession {
+    running: Arc<AtomicBool>,
+    _streams: Vec<Stream>,
+    workers: Vec<JoinHandle<()>>,
+    events_tx: Option<broadcast::Sender<PipelineEvent>>,
+}
+
+impl BridgeSession {
+    /// Subscribe to live transcript / translation / latency events.
+    pub fn subscribe(&self) -> broadcast::Receiver<PipelineEvent> {
+        self.events_tx
+            .as_ref()
+            .expect("events channel")
+            .subscribe()
+    }
+
+    /// Start outbound and/or inbound pipelines according to `mode`.
+    pub fn start(config: Config, mode: SessionMode) -> Result<Self> {
+        // Echo prevention: separate devices + half-duplex EchoGate between sides.
+        let running = Arc::new(AtomicBool::new(true));
+        let (events_tx, _) = broadcast::channel::<PipelineEvent>(128);
+
+        let echo_gate = EchoGate::new(
+            config.echo_gate.enabled,
+            u64::from(config.echo_gate.hold_ms),
+        );
+
+        let mut streams = Vec::new();
+        let mut workers = Vec::new();
+
+        if let Some(path) = config.subtitle_log.as_ref() {
+            workers.push(spawn_subtitle_logger(
+                PathBuf::from(path),
+                events_tx.subscribe(),
+            ));
+        }
+
+        if mode.outbound() {
+            let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(32);
+            let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>(8);
+
+            let cap = AudioBridge::start_capture(
+                config.audio.input_device.as_deref(),
+                config.audio.ring_capacity,
+                chunk_tx,
+                Arc::clone(&running),
+            )
+            .context("failed to start outbound capture (physical mic)")?;
+            streams.push(cap);
+
+            let play = AudioBridge::start_playback(
+                config.audio.virtual_mic_output.as_deref(),
+                config.audio.ring_capacity,
+                pcm_rx,
+                Arc::clone(&running),
+            )
+            .context("failed to start outbound playback (virtual mic)")?;
+            streams.push(play);
+
+            workers.push(spawn_pipeline_worker(
+                PipelineDirection::Outbound,
+                config.clone(),
+                chunk_rx,
+                pcm_tx,
+                events_tx.clone(),
+                echo_gate.clone(),
+            ));
+            tracing::info!("outbound pipeline started (physical mic → virtual mic)");
+        }
+
+        if mode.inbound() {
+            let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(32);
+            let (original_tx, original_rx) = mpsc::channel::<Vec<f32>>(32);
+            let (tts_tx, tts_rx) = mpsc::channel::<Vec<f32>>(8);
+            let (mixed_tx, mixed_rx) = mpsc::channel::<Vec<f32>>(16);
+
+            let cap = AudioBridge::start_capture(
+                config.audio.virtual_cable_input.as_deref(),
+                config.audio.ring_capacity,
+                chunk_tx,
+                Arc::clone(&running),
+            )
+            .context("failed to start inbound capture (virtual cable)")?;
+            streams.push(cap);
+
+            let play = AudioBridge::start_playback(
+                config.audio.output_device.as_deref(),
+                config.audio.ring_capacity,
+                mixed_rx,
+                Arc::clone(&running),
+            )
+            .context("failed to start inbound playback (headphones)")?;
+            streams.push(play);
+
+            workers.push(spawn_ducking_mixer(
+                config.ducking.clone(),
+                original_rx,
+                tts_rx,
+                mixed_tx,
+            ));
+
+            workers.push(spawn_inbound_pipeline_worker(
+                config.clone(),
+                chunk_rx,
+                original_tx,
+                tts_tx,
+                events_tx.clone(),
+                echo_gate.clone(),
+            ));
+            tracing::info!(
+                duck_factor = config.ducking.factor,
+                mute = config.ducking.mute_original,
+                pass_through = config.ducking.pass_through_original,
+                echo_gate = config.echo_gate.enabled,
+                "inbound pipeline started (virtual cable → ducking mixer → headphones)"
+            );
+        }
+
+        Ok(Self {
+            running,
+            _streams: streams,
+            workers,
+            events_tx: Some(events_tx),
+        })
+    }
+
+    /// Request cooperative shutdown of audio drain threads and wait for workers.
+    pub async fn shutdown(mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        self.events_tx.take();
+        self._streams.clear();
+        for w in self.workers.drain(..) {
+            let _ = w.await;
+        }
+    }
+}
