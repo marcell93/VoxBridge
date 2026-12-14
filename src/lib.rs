@@ -1,6 +1,7 @@
 //! VoxBridge library: audio bridging and speech-to-speech pipelines.
 
 pub mod audio;
+pub mod bench_translate;
 pub mod config;
 pub mod controls;
 pub mod doctor;

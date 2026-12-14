@@ -120,10 +120,14 @@ impl Translator for HttpTranslator {
         let system = translation_system_prompt(&self.model, source, target);
 
         if self.ollama_style {
+            // Short context keeps resident RAM near the weight size for live speech.
             let body = json!({
                 "model": self.model,
                 "stream": false,
-                "options": { "temperature": 0.0 },
+                "options": {
+                    "temperature": 0.0,
+                    "num_ctx": 1024
+                },
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": text},

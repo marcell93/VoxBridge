@@ -2,18 +2,25 @@
 
 Target audience: **developer laptops/desktops** (typically 16–32 GB RAM, optional NVIDIA GPU 6–12 GB). Goal: stay offline-capable, low cost, and fast enough for live calls (target &lt; 2 s end-to-end).
 
-## Important: Qwen “A3B” ≠ 3.5 GB on disk
+## Important: “3.5 GB RAM” vs A3B vs download size
 
-Models named like **`qwen3:30b-a3b`** or **`qwen3.5:35b-a3b`** are **Mixture-of-Experts**:
+| Phrase | Reality |
+|--------|---------|
+| **~3.5 GB RAM budget** (your goal) | Resident memory while translating short utterances |
+| **A3B** (`qwen3.5:35b-a3b`) | ~3B *active* params → fast, but **~22 GB resident** |
+| **Download 3.3 GB** | Weight file size; runtime is download **+** KV cache |
 
-| What people hear | What it actually means |
-|------------------|------------------------|
-| “Only 3B / 3.5B” | **Active** parameters per token → **speed** like a small model |
-| Download / RAM | **All experts** still load → about **18–22 GB** (Q4) for 30B/35B-A3B |
+For a **~3.5 GB RAM** translator, use the shortlist and harness in **[MODEL_BENCH.md](MODEL_BENCH.md)**.
 
-So A3B is excellent if you have **~20 GB+ unified RAM or VRAM**. It is **not** a 3.5 GB download.
+Quick answer before you bench:
 
-The model that *does* sit near **3.3 GB** and is translation-specialized is **TranslateGemma 4B**.
+- **Best specialized near ~3.5–4 GB:** `translategemma:4b` with `num_ctx=1024`
+- **Safest under 3.5 GB:** `llama3.2:3b` or `qwen3:4b` / Index-Translate-2B
+- **Do not use for this budget:** any `*b-a3b` 30B/35B MoE
+
+```bash
+voxbridge bench-translate
+```
 
 ## Recommended stack (default for most developers)
 

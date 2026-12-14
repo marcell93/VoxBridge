@@ -12,6 +12,7 @@ use voxbridge::doctor::{print_doctor_report, run_doctor};
 use voxbridge::pipeline::subtitles::format_partial;
 use voxbridge::pipeline::PipelineEvent;
 use voxbridge::session::{BridgeSession, SessionMode};
+use voxbridge::bench_translate::run_bench_translate;
 use voxbridge::setup_local::run_setup_local;
 
 #[derive(Debug, Parser)]
@@ -48,6 +49,18 @@ enum Commands {
         /// Optional config to validate alongside setup advice.
         #[arg(long, default_value = "voxbridge.toml")]
         config: PathBuf,
+    },
+    /// Benchmark free local translators near the ~3.5 GB RAM budget.
+    BenchTranslate {
+        /// Comma-separated Ollama model tags.
+        #[arg(long)]
+        models: Option<String>,
+        /// Ollama chat endpoint.
+        #[arg(long, default_value = "http://127.0.0.1:11434/api/chat")]
+        endpoint: String,
+        /// Context tokens (keep small to stay near 3.5 GB RAM).
+        #[arg(long, default_value_t = 1024)]
+        num_ctx: u32,
     },
     /// Open the desktop control panel (Start/Stop + feature toggles).
     #[cfg(feature = "gui")]
@@ -99,6 +112,21 @@ async fn main() -> ExitCode {
         Commands::InitConfig { path } => cmd_init_config(path),
         Commands::Doctor { config } => cmd_doctor(config),
         Commands::SetupLocal { config } => cmd_setup_local(config),
+        Commands::BenchTranslate {
+            models,
+            endpoint,
+            num_ctx,
+        } => {
+            let list = models.map(|s| {
+                s.split(',')
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect::<Vec<_>>()
+            });
+            run_bench_translate(&endpoint, list, num_ctx)
+                .await
+                .map_err(Into::into)
+        }
         #[cfg(feature = "gui")]
         Commands::Gui { config } => cmd_gui(config),
         Commands::Run {
