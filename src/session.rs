@@ -3,6 +3,8 @@
 use crate::audio::mixer::spawn_ducking_mixer;
 use crate::audio::{AudioBridge, CapturedChunk};
 use crate::config::Config;
+use crate::controls::FeatureControls;
+use crate::notes::{spawn_notes_worker, NotesJournal};
 use crate::pipeline::echo_gate::EchoGate;
 use crate::pipeline::subtitles::spawn_subtitle_logger;
 use crate::pipeline::{
@@ -12,7 +14,7 @@ use anyhow::{Context, Result};
 use cpal::Stream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
@@ -40,9 +42,19 @@ pub struct BridgeSession {
     _streams: Vec<Stream>,
     workers: Vec<JoinHandle<()>>,
     events_tx: Option<broadcast::Sender<PipelineEvent>>,
+    controls: FeatureControls,
+    notes: Arc<Mutex<NotesJournal>>,
 }
 
 impl BridgeSession {
+    pub fn controls(&self) -> &FeatureControls {
+        &self.controls
+    }
+
+    pub fn notes(&self) -> Arc<Mutex<NotesJournal>> {
+        Arc::clone(&self.notes)
+    }
+
     /// Subscribe to live transcript / translation / latency events.
     pub fn subscribe(&self) -> broadcast::Receiver<PipelineEvent> {
         self.events_tx
@@ -52,10 +64,10 @@ impl BridgeSession {
     }
 
     /// Start outbound and/or inbound pipelines according to `mode`.
-    pub fn start(config: Config, mode: SessionMode) -> Result<Self> {
-        // Echo prevention: separate devices + half-duplex EchoGate between sides.
+    pub fn start(config: Config, mode: SessionMode, controls: FeatureControls) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
         let (events_tx, _) = broadcast::channel::<PipelineEvent>(128);
+        let notes = Arc::new(Mutex::new(NotesJournal::default()));
 
         let echo_gate = EchoGate::new(
             config.echo_gate.enabled,
@@ -65,10 +77,23 @@ impl BridgeSession {
         let mut streams = Vec::new();
         let mut workers = Vec::new();
 
-        if let Some(path) = config.subtitle_log.as_ref() {
+        let jsonl = config.subtitle_log.as_ref().map(PathBuf::from);
+        let srt = config.subtitle_srt.as_ref().map(PathBuf::from);
+        if jsonl.is_some() || srt.is_some() {
             workers.push(spawn_subtitle_logger(
-                PathBuf::from(path),
+                jsonl,
+                srt,
+                controls.clone(),
                 events_tx.subscribe(),
+            ));
+        }
+
+        if let Some(path) = config.notes_path.as_ref() {
+            workers.push(spawn_notes_worker(
+                PathBuf::from(path),
+                controls.clone(),
+                events_tx.subscribe(),
+                Arc::clone(&notes),
             ));
         }
 
@@ -101,6 +126,7 @@ impl BridgeSession {
                 pcm_tx,
                 events_tx.clone(),
                 echo_gate.clone(),
+                controls.clone(),
             ));
             tracing::info!("outbound pipeline started (physical mic → virtual mic)");
         }
@@ -143,26 +169,25 @@ impl BridgeSession {
                 tts_tx,
                 events_tx.clone(),
                 echo_gate.clone(),
+                controls.clone(),
             ));
-            tracing::info!(
-                duck_factor = config.ducking.factor,
-                mute = config.ducking.mute_original,
-                pass_through = config.ducking.pass_through_original,
-                echo_gate = config.echo_gate.enabled,
-                "inbound pipeline started (virtual cable → ducking mixer → headphones)"
-            );
+            tracing::info!("inbound pipeline started (virtual cable → ducking mixer → headphones)");
         }
 
+        // Engine starts armed; GUI/CLI may flip master on immediately.
         Ok(Self {
             running,
             _streams: streams,
             workers,
             events_tx: Some(events_tx),
+            controls,
+            notes,
         })
     }
 
     /// Request cooperative shutdown of audio drain threads and wait for workers.
     pub async fn shutdown(mut self) {
+        self.controls.set_master(false);
         self.running.store(false, Ordering::SeqCst);
         self.events_tx.take();
         self._streams.clear();

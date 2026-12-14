@@ -31,3 +31,8 @@ models/
 # Logs
 *.log
 logs/
+
+# Generated session artifacts (keep examples untracked)
+voxbridge-notes.md
+voxbridge-subtitles.jsonl
+voxbridge-subtitles.srt

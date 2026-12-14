@@ -40,7 +40,7 @@ impl HttpTranslator {
         let model = providers
             .translator_model
             .clone()
-            .unwrap_or_else(|| "llama3.2".into());
+            .unwrap_or_else(|| "translategemma:4b".into());
         let ollama_style = providers.translator == "ollama"
             || endpoint.contains(":11434")
             || endpoint.contains("/api/chat");
@@ -52,6 +52,41 @@ impl HttpTranslator {
             ollama_style,
         })
     }
+}
+
+fn translation_system_prompt(model: &str, source: &str, target: &str) -> String {
+    // TranslateGemma prefers concise, translation-only prompts with language codes.
+    if model.contains("translategemma") {
+        format!(
+            "Translate the following text from {source} to {target}. \
+             Output only the translation. Do not add quotes, labels, or explanations."
+        )
+    } else {
+        format!(
+            "You are a precise real-time speech translation engine. \
+             Translate from {source} to {target}. \
+             Return only the spoken translation, with no quotes or commentary. \
+             Keep punctuation natural for text-to-speech."
+        )
+    }
+}
+
+fn strip_thinking_noise(raw: &str) -> String {
+    // Some Qwen "thinking" models wrap chain-of-thought; keep the last non-empty line.
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.rfind("</think>") {
+        return trimmed[idx + "</think>".len()..].trim().to_string();
+    }
+    if trimmed.contains("<think>") {
+        return trimmed
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty() && !l.contains("think"))
+            .unwrap_or(trimmed)
+            .trim()
+            .to_string();
+    }
+    trimmed.to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,15 +117,13 @@ struct OpenAiMessage {
 #[async_trait]
 impl Translator for HttpTranslator {
     async fn translate(&self, text: &str, source: &str, target: &str) -> Result<String> {
-        let system = format!(
-            "You are a precise translation engine. Translate from {source} to {target}. \
-             Return only the translation, with no quotes or commentary."
-        );
+        let system = translation_system_prompt(&self.model, source, target);
 
         if self.ollama_style {
             let body = json!({
                 "model": self.model,
                 "stream": false,
+                "options": { "temperature": 0.0 },
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": text},
@@ -111,7 +144,7 @@ impl Translator for HttpTranslator {
                 .message
                 .map(|m| m.content)
                 .context("missing message in Ollama response")?;
-            return Ok(content.trim().to_string());
+            return Ok(strip_thinking_noise(&content));
         }
 
         let body = json!({
@@ -141,7 +174,7 @@ impl Translator for HttpTranslator {
             .first()
             .map(|c| c.message.content.clone())
             .context("empty choices in translation response")?;
-        Ok(content.trim().to_string())
+        Ok(strip_thinking_noise(&content))
     }
 }
 
@@ -163,5 +196,18 @@ mod tests {
         let t = DummyTranslator;
         let out = t.translate("hello", "en", "es").await.expect("ok");
         assert_eq!(out, "[en->es] hello");
+    }
+
+    #[test]
+    fn strips_qwen_think_blocks() {
+        let raw = "<think>\nplan...\n</think>\nHola mundo";
+        assert_eq!(strip_thinking_noise(raw), "Hola mundo");
+    }
+
+    #[test]
+    fn translategemma_prompt_mentions_codes() {
+        let p = translation_system_prompt("translategemma:4b", "en", "es");
+        assert!(p.contains("en"));
+        assert!(p.contains("es"));
     }
 }

@@ -1,5 +1,6 @@
 //! Configuration loading and validation for VoxBridge.
 
+use crate::controls::FeatureDefaults;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -28,6 +29,15 @@ pub struct Config {
     /// Optional JSONL path for live subtitle / latency events.
     #[serde(default)]
     pub subtitle_log: Option<String>,
+    /// Optional SRT path for translated captions.
+    #[serde(default)]
+    pub subtitle_srt: Option<String>,
+    /// Optional Markdown path for call notes.
+    #[serde(default)]
+    pub notes_path: Option<String>,
+    /// Default on/off state for GUI / runtime feature toggles.
+    #[serde(default)]
+    pub features: FeatureDefaults,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -280,7 +290,7 @@ impl Default for Config {
                 translator: "dummy".into(),
                 translator_endpoint: Some("http://127.0.0.1:11434/api/chat".into()),
                 translator_api_key: None,
-                translator_model: Some("llama3.2".into()),
+                translator_model: Some("translategemma:4b".into()),
                 tts: "dummy".into(),
                 piper_bin: Some("piper".into()),
                 piper_model: None,
@@ -303,7 +313,10 @@ impl Default for Config {
             pipeline: PipelineLimits::default(),
             echo_gate: EchoGateConfig::default(),
             output: OutputConfig::default(),
-            subtitle_log: None,
+            subtitle_log: Some("voxbridge-subtitles.jsonl".into()),
+            subtitle_srt: Some("voxbridge-subtitles.srt".into()),
+            notes_path: Some("voxbridge-notes.md".into()),
+            features: FeatureDefaults::default(),
         }
     }
 }

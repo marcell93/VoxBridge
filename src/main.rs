@@ -7,10 +7,12 @@ use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 use voxbridge::audio::devices::{list_devices, DeviceInfo, DeviceKind};
 use voxbridge::config::Config;
+use voxbridge::controls::FeatureControls;
 use voxbridge::doctor::{print_doctor_report, run_doctor};
 use voxbridge::pipeline::subtitles::format_partial;
 use voxbridge::pipeline::PipelineEvent;
 use voxbridge::session::{BridgeSession, SessionMode};
+use voxbridge::setup_local::run_setup_local;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,7 +43,20 @@ enum Commands {
         #[arg(long, default_value = "voxbridge.toml")]
         config: PathBuf,
     },
-    /// Start the bidirectional (or uni-directional) translation bridge.
+    /// Print recommended free/local models and check Ollama / devices.
+    SetupLocal {
+        /// Optional config to validate alongside setup advice.
+        #[arg(long, default_value = "voxbridge.toml")]
+        config: PathBuf,
+    },
+    /// Open the desktop control panel (Start/Stop + feature toggles).
+    #[cfg(feature = "gui")]
+    Gui {
+        /// Path to the TOML configuration file.
+        #[arg(long, default_value = "voxbridge.toml")]
+        config: PathBuf,
+    },
+    /// Start the bidirectional (or uni-directional) translation bridge (CLI).
     Run {
         /// Path to the TOML configuration file.
         #[arg(long, default_value = "voxbridge.toml")]
@@ -83,6 +98,9 @@ async fn main() -> ExitCode {
         Commands::Devices => cmd_devices(),
         Commands::InitConfig { path } => cmd_init_config(path),
         Commands::Doctor { config } => cmd_doctor(config),
+        Commands::SetupLocal { config } => cmd_setup_local(config),
+        #[cfg(feature = "gui")]
+        Commands::Gui { config } => cmd_gui(config),
         Commands::Run {
             config,
             mode,
@@ -144,7 +162,7 @@ fn cmd_init_config(path: PathBuf) -> Result<()> {
     }
     Config::write_example(&path)?;
     println!("Wrote example configuration to {}", path.display());
-    println!("Edit device names using `voxbridge devices`, then run with `voxbridge run`.");
+    println!("Edit device names using `voxbridge devices`, then open the panel with `voxbridge gui`.");
     Ok(())
 }
 
@@ -152,7 +170,10 @@ fn cmd_doctor(config: PathBuf) -> Result<()> {
     let path = if config.exists() {
         Some(config.as_path())
     } else {
-        println!("note: {} not found — running device checks only", config.display());
+        println!(
+            "note: {} not found — running device checks only",
+            config.display()
+        );
         None
     };
     let checks = run_doctor(path)?;
@@ -165,6 +186,21 @@ fn cmd_doctor(config: PathBuf) -> Result<()> {
     }
 }
 
+fn cmd_setup_local(config: PathBuf) -> Result<()> {
+    let path = if config.exists() {
+        Some(config.as_path())
+    } else {
+        None
+    };
+    run_setup_local(path)
+}
+
+#[cfg(feature = "gui")]
+fn cmd_gui(config: PathBuf) -> Result<()> {
+    // egui owns the main thread; Tokio runs inside the app for session I/O.
+    voxbridge::gui::run_gui(config)
+}
+
 async fn cmd_run(
     config_path: PathBuf,
     mode: RunMode,
@@ -175,19 +211,19 @@ async fn cmd_run(
         config.subtitle_log = Some(path.display().to_string());
     }
 
+    let controls = FeatureControls::new(&config.features);
+    controls.set_master(true);
+
     tracing::info!(
         path = %config_path.display(),
         mode = ?mode,
         source = %config.languages.source,
         target = %config.languages.target,
-        adaptive_vad = config.vad.adaptive,
-        echo_gate = config.echo_gate.enabled,
-        partials = config.pipeline.partial_transcripts,
         "loaded configuration"
     );
 
-    let show_console = config.output.console_subtitles;
-    let session = BridgeSession::start(config, mode.into())?;
+    let show_console = config.output.console_subtitles && controls.subtitles();
+    let session = BridgeSession::start(config, mode.into(), controls)?;
     let mut events_rx = session.subscribe();
 
     let printer = tokio::spawn(async move {
@@ -229,6 +265,7 @@ async fn cmd_run(
     });
 
     println!("VoxBridge is running. Press Ctrl+C to stop.");
+    println!("Tip: use `voxbridge gui` for Start/Stop and feature toggles.");
 
     tokio::signal::ctrl_c()
         .await

@@ -11,7 +11,9 @@ categories = ["multimedia::audio", "command-line-utilities"]
 rust-version = "1.74"
 
 [features]
-default = []
+default = ["gui"]
+# Desktop control panel (Start/Stop + feature toggles).
+gui = ["dep:eframe", "dep:egui"]
 # Optional local Whisper STT via whisper-rs (heavy native dependency).
 whisper-local = ["dep:whisper-rs"]
 
@@ -30,6 +32,8 @@ ringbuf = "0.4"
 rubato = "0.16"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 async-trait = "0.1"
+eframe = { version = "0.31", optional = true, default-features = true }
+egui = { version = "0.31", optional = true }
 
 # Optional heavy backends
 whisper-rs = { version = "0.13", optional = true }

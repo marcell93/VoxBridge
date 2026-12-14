@@ -1,5 +1,6 @@
-//! JSONL subtitle / event log writer for live call transcripts.
+//! JSONL + SRT subtitle writers for live translated captions.
 
+use crate::controls::FeatureControls;
 use crate::pipeline::orchestrator::{PipelineDirection, PipelineEvent};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -120,23 +121,127 @@ impl SubtitleLog {
     }
 }
 
-/// Spawn a task that mirrors pipeline events into a JSONL file.
-pub fn spawn_subtitle_logger(
+/// Simple SRT writer for translated captions (approx timestamps from wall clock).
+pub struct SrtWriter {
     path: PathBuf,
+    file: File,
+    index: u32,
+    session_start_ms: u64,
+}
+
+impl SrtWriter {
+    pub fn create(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create srt dir {}", parent.display()))?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open srt {}", path.display()))?;
+        let session_start_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Ok(Self {
+            path,
+            file,
+            index: 0,
+            session_start_ms,
+        })
+    }
+
+    pub fn write_cue(&mut self, text: &str, hold_ms: u64) -> Result<()> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let start = now.saturating_sub(self.session_start_ms);
+        let end = start + hold_ms.max(1_500);
+        self.index += 1;
+        writeln!(self.file, "{}", self.index)?;
+        writeln!(
+            self.file,
+            "{} --> {}",
+            format_srt_time(start),
+            format_srt_time(end)
+        )?;
+        writeln!(self.file, "{text}")?;
+        writeln!(self.file)?;
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn format_srt_time(ms: u64) -> String {
+    let hours = ms / 3_600_000;
+    let minutes = (ms / 60_000) % 60;
+    let seconds = (ms / 1_000) % 60;
+    let millis = ms % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
+}
+
+/// Spawn a task that mirrors pipeline events into JSONL (and optional SRT) when enabled.
+pub fn spawn_subtitle_logger(
+    jsonl_path: Option<PathBuf>,
+    srt_path: Option<PathBuf>,
+    controls: FeatureControls,
     mut events: broadcast::Receiver<PipelineEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut log = match SubtitleLog::create(&path) {
-            Ok(l) => l,
-            Err(err) => {
-                tracing::error!(error = %err, path = %path.display(), "subtitle log open failed");
-                return;
-            }
+        let mut jsonl = match jsonl_path {
+            Some(path) => match SubtitleLog::create(&path) {
+                Ok(l) => {
+                    tracing::info!(path = %l.path().display(), "subtitle JSONL log enabled");
+                    Some(l)
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "subtitle JSONL open failed");
+                    None
+                }
+            },
+            None => None,
         };
-        tracing::info!(path = %log.path().display(), "subtitle JSONL log enabled");
+
+        let mut srt = match srt_path {
+            Some(path) => match SrtWriter::create(&path) {
+                Ok(s) => {
+                    tracing::info!(path = %s.path().display(), "subtitle SRT log enabled");
+                    Some(s)
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "subtitle SRT open failed");
+                    None
+                }
+            },
+            None => None,
+        };
+
         while let Ok(ev) = events.recv().await {
-            if let Err(err) = log.write_event(&ev) {
-                tracing::warn!(error = %err, "subtitle log write failed");
+            if !controls.master() || !controls.subtitles() {
+                continue;
+            }
+
+            if let Some(log) = jsonl.as_mut() {
+                if let Err(err) = log.write_event(&ev) {
+                    tracing::warn!(error = %err, "subtitle JSONL write failed");
+                }
+            }
+
+            if let (Some(writer), PipelineEvent::Translation { text, .. }) = (srt.as_mut(), &ev) {
+                if let Err(err) = writer.write_cue(text, 2_500) {
+                    tracing::warn!(error = %err, "subtitle SRT write failed");
+                }
             }
         }
     })
@@ -164,5 +269,10 @@ mod tests {
         let raw = std::fs::read_to_string(&path).expect("read");
         assert!(raw.contains("\"hello\""));
         assert!(raw.contains("transcript"));
+    }
+
+    #[test]
+    fn srt_time_format() {
+        assert_eq!(format_srt_time(3_661_234), "01:01:01,234");
     }
 }

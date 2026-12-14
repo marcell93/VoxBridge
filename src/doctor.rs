@@ -79,6 +79,19 @@ pub fn run_doctor(config_path: Option<&Path>) -> Result<Vec<DoctorCheck>> {
                     });
                 }
 
+                if cfg.providers.translator == "ollama" {
+                    checks.push(check_binary("ollama", "ollama"));
+                    if let Some(model) = &cfg.providers.translator_model {
+                        checks.push(DoctorCheck {
+                            name: "translator_model".into(),
+                            ok: true,
+                            detail: format!(
+                                "configured `{model}` — ensure it is pulled (`ollama pull …`)"
+                            ),
+                        });
+                    }
+                }
+
                 #[cfg(feature = "whisper-local")]
                 checks.push(DoctorCheck {
                     name: "feature_whisper_local".into(),

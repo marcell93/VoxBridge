@@ -1,0 +1,77 @@
+# VoxBridge — recommended local / free stack for developer machines.
+# Copy to ../voxbridge.toml and set device names from `voxbridge devices`.
+#
+# Translation default: TranslateGemma 4B (~3.3 GB via Ollama) — NOT Qwen A3B.
+# Qwen3.5 35B-A3B is fast (3B active) but still needs ~22 GB on disk/RAM.
+
+[audio]
+input_device = null
+virtual_mic_output = null
+virtual_cable_input = null
+output_device = null
+sample_rate = 16000
+ring_capacity = 32000
+output_gain = 1.0
+soft_limiter = true
+
+[languages]
+source = "en"
+target = "es"
+
+[providers]
+# Start with dummy STT while validating virtual-cable routing, then switch to http Whisper.
+stt = "dummy"
+stt_endpoint = "http://127.0.0.1:8080/v1/audio/transcriptions"
+stt_api_key = null
+
+translator = "ollama"
+translator_endpoint = "http://127.0.0.1:11434/api/chat"
+translator_api_key = null
+# Recommended for 8–16 GB machines:
+translator_model = "translategemma:4b"
+# Better quality if you have ~16 GB free for the model:
+# translator_model = "translategemma:12b"
+# MoE quality/speed if you have ~20 GB+ RAM/VRAM (NOT 3.5 GB download):
+# translator_model = "qwen3.5:35b-a3b"
+
+tts = "dummy"
+piper_bin = "piper"
+piper_model = null
+tts_endpoint = null
+
+[vad]
+energy_threshold = 0.02
+hangover_ms = 300
+frame_ms = 30
+preroll_ms = 200
+adaptive = true
+adaptive_ratio = 2.5
+noise_alpha = 0.05
+
+[ducking]
+factor = 0.2
+mute_original = false
+pass_through_original = true
+
+[pipeline]
+min_utterance_ms = 400
+max_utterance_ms = 8000
+partial_transcripts = true
+partial_interval_ms = 1200
+
+[echo_gate]
+enabled = true
+hold_ms = 250
+
+[output]
+console_subtitles = true
+
+subtitle_log = "voxbridge-subtitles.jsonl"
+subtitle_srt = "voxbridge-subtitles.srt"
+notes_path = "voxbridge-notes.md"
+
+[features]
+audio_translation = true
+notes = true
+notes_translation = true
+subtitles = true

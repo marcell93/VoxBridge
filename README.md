@@ -2,18 +2,66 @@
 
 **Real-time bidirectional speech-to-speech translation bridge** for live calls.
 
-VoxBridge sits between your physical microphone / headphones and virtual audio devices so you can speak one language while Slack, Microsoft Teams, Discord, or Zoom hear another — with live subtitles in the console.
+VoxBridge sits between your physical microphone / headphones and virtual audio devices so you can speak one language while Slack, Microsoft Teams, Discord, or Zoom hear another — with live subtitles, call notes, and a desktop control panel.
 
 License: **MIT OR Apache-2.0**
 
 ## Features
 
+- Desktop **Start / Stop** panel with independent toggles:
+  - Audio translation (voice dubbing)
+  - Notes + notes translation
+  - Translated subtitles (JSONL / SRT)
 - Bidirectional pipelines (outbound + inbound) running concurrently on Tokio
 - Lock-free audio bridging (`cpal` ↔ `ringbuf`) — no HTTP, locks, or heavy allocs inside audio callbacks
 - Modular traits: VAD, STT, Translator, TTS (swap local engines or HTTP APIs)
 - Out-of-the-box **dummy** backends for routing / latency tests without models
 - Optional local Whisper behind `--features whisper-local`
 - Cross-platform: Linux (PipeWire/ALSA), macOS (CoreAudio + BlackHole), Windows (WASAPI + VB-Cable)
+
+## Install (Windows / macOS / Linux)
+
+```bash
+# From source (recommended while the project is early)
+git clone https://github.com/marcell93/VoxBridge.git
+cd VoxBridge
+cargo install --path .          # installs `voxbridge` with the GUI (default features)
+
+# First-time setup
+voxbridge devices
+voxbridge init-config
+# edit voxbridge.toml (device names + languages)
+voxbridge setup-local           # recommended free models + Ollama checks
+voxbridge doctor
+voxbridge gui                   # control panel: Start/Stop + feature switches
+```
+
+See **[docs/MODELS.md](docs/MODELS.md)** for the recommended free/local stack (TranslateGemma 4B ≈ 3.3 GB, Piper, Whisper) and an honest note on Qwen **A3B** models (~22 GB download, not 3.5 GB).
+
+
+CLI-only install (no GUI deps):
+
+```bash
+cargo install --path . --no-default-features
+```
+
+> Packaged installers (MSI / DMG / Flatpak) are on the roadmap. Until then, `cargo install` is the supported path on all three OSes.
+
+## Control panel
+
+```bash
+voxbridge gui --config voxbridge.toml
+```
+
+| Control | Effect |
+|---------|--------|
+| **START / STOP** | Master power for the whole bridge |
+| **Audio translation** | TTS into virtual mic / headphones |
+| **Notes** | Append transcripts to `notes_path` Markdown |
+| **Notes translation** | Also store the translated line in notes |
+| **Translated subtitles** | Write JSONL + SRT captions while running |
+
+Toggles can be flipped live while the engine is running. Defaults live under `[features]` in `voxbridge.toml`.
 
 ## Architecture
 
@@ -53,11 +101,11 @@ cargo run -- devices
 # Generate example config
 cargo run -- init-config --path voxbridge.toml
 
-# Edit voxbridge.toml, then run (dummy STT/MT/TTS by default)
-cargo run -- run --config voxbridge.toml
+# Edit voxbridge.toml, then open the control panel
+cargo run --release -- gui --config voxbridge.toml
 
-# Outbound only
-cargo run -- run --config voxbridge.toml --mode outbound-only
+# Or headless CLI
+cargo run --release -- run --config voxbridge.toml
 ```
 
 Environment logging: `RUST_LOG=info,voxbridge=debug`
@@ -76,7 +124,9 @@ Key fields:
 | `pipeline` | `min_utterance_ms`, `max_utterance_ms`, `partial_transcripts`, `partial_interval_ms` |
 | `echo_gate` | `enabled`, `hold_ms` — half-duplex block so TTS is not re-translated |
 | `audio` | also `output_gain`, `soft_limiter` |
-| `subtitle_log` | optional JSONL path for transcripts / translations / latency |
+| `subtitle_log` / `subtitle_srt` | JSONL + SRT paths for translated captions |
+| `notes_path` | Markdown call notes |
+| `features` | default toggles: `audio_translation`, `notes`, `notes_translation`, `subtitles` |
 
 Example provider wiring:
 
@@ -123,6 +173,8 @@ Example provider wiring:
 voxbridge devices
 voxbridge init-config [--path voxbridge.toml]
 voxbridge doctor [--config voxbridge.toml]
+voxbridge setup-local [--config voxbridge.toml]
+voxbridge gui [--config voxbridge.toml]
 voxbridge run --config voxbridge.toml [--mode bidirectional|outbound-only|inbound-only] [--subtitle-log subs.jsonl]
 ```
 
@@ -158,12 +210,15 @@ Outbound and inbound stay on separate devices/channels to reduce feedback loops.
 - [x] Adaptive energy VAD (noise-floor tracking)
 - [x] Half-duplex echo gate between outbound/inbound
 - [x] TTS gain + soft limiter
-- [x] JSONL subtitle log + `voxbridge doctor`
+- [x] JSONL / SRT subtitle log + `voxbridge doctor`
+- [x] Desktop control panel (`voxbridge gui`) with live feature toggles
+- [x] Call notes Markdown + notes translation toggle
 - [ ] Native Piper / Kokoro bindings (avoid CLI spawn)
-- [ ] GUI device picker and live subtitle window
+- [ ] System tray / auto-start on login
+- [ ] Device picker inside the GUI
 - [ ] Full AEC (adaptive filter) beyond half-duplex gate
 - [x] Ducking mixer for inbound original + TTS
-- [ ] Packaging: Homebrew, Scoop, Flatpak
+- [ ] Packaging: Homebrew, Scoop, Flatpak / MSI / DMG
 
 ## License
 
