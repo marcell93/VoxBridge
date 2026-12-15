@@ -28,9 +28,15 @@ models/
 *.ggml
 *.onnx
 
-# Logs
+# Logs / local server stderr captures
 *.log
+*.err
+*.log.err
 logs/
+mt-server.err
+stt-server.log
+clone-tts.log
+piper-server.log
 
 # Generated session artifacts (keep examples untracked)
 voxbridge-notes.md
