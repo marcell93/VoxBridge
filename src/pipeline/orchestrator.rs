@@ -14,6 +14,7 @@ use crate::pipeline::stt::{build_stt, SpeechToText};
 use crate::pipeline::translator::{build_translator, Translator};
 use crate::pipeline::tts::{build_tts, TextToSpeech};
 use crate::pipeline::vad::{build_vad, EnergyVad, VadDecision, VoiceActivityDetector};
+use crate::trace_log;
 use anyhow::Result;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -99,6 +100,8 @@ pub struct PipelineOrchestrator {
     soft_limiter: bool,
     /// When true, outbound mic audio is forwarded live to the virtual cable.
     mic_passthrough: bool,
+    /// Correlates speech → STT → MT → TTS rows in `voxbridge-trace.jsonl`.
+    current_utt_id: Option<u64>,
 }
 
 impl PipelineOrchestrator {
@@ -157,6 +160,7 @@ impl PipelineOrchestrator {
             output_gain: config.audio.output_gain,
             soft_limiter: config.audio.soft_limiter,
             mic_passthrough: config.audio.mic_passthrough,
+            current_utt_id: None,
         })
     }
 
@@ -236,14 +240,20 @@ impl PipelineOrchestrator {
                         self.utterance.extend_from_slice(&head);
                         self.utterance_started = Some(Instant::now());
                         self.set_speaking(true);
+                        let utt_id = trace_log::next_utt_id();
+                        self.current_utt_id = Some(utt_id);
+                        let rms = frame_rms(&frame);
+                        trace_log::stage_speech_start(utt_id, self.direction.as_str(), rms);
                         tracing::info!(
                             direction = self.direction.as_str(),
-                            "1/4 speaking detected (listening…)"
+                            utt_id,
+                            "1/4 SPEAKING (listening…)"
                         );
+                        eprintln!(">>> [1] HABLANDO… (utt={utt_id})");
                         let _ = events.send(PipelineEvent::Stage {
                             direction: self.direction,
-                            stage: "1 speaking".into(),
-                            detail: "listening…".into(),
+                            stage: "1 HABLANDO".into(),
+                            detail: "te estoy escuchando…".into(),
                             elapsed_ms: 0,
                         });
                     }
@@ -270,15 +280,27 @@ impl PipelineOrchestrator {
                             self.utterance.extend_from_slice(&frame);
                             continue;
                         }
+                        let audio_ms = ((self.utterance.len() as f32 / 16.0).round() as u32).max(1);
+                        let rms = frame_rms(&self.utterance);
+                        if let Some(utt_id) = self.current_utt_id {
+                            trace_log::stage_speech_end(
+                                utt_id,
+                                self.direction.as_str(),
+                                spoke_ms,
+                                audio_ms,
+                                rms,
+                            );
+                        }
                         tracing::info!(
                             direction = self.direction.as_str(),
                             spoke_ms,
-                            "1/4 speech ended → starting STT/MT/TTS"
+                            "1/4 speech ended → STT"
                         );
+                        eprintln!(">>> [1] PAUSA → transcribiendo… (spoke {spoke_ms} ms)");
                         let _ = events.send(PipelineEvent::Stage {
                             direction: self.direction,
-                            stage: "1 speech ended".into(),
-                            detail: format!("spoke {spoke_ms} ms, processing…"),
+                            stage: "1 PAUSA".into(),
+                            detail: format!("hablaste {spoke_ms} ms → transcribiendo…"),
                             elapsed_ms: spoke_ms,
                         });
                         if let Some(pcm) = self.flush_utterance(events).await? {
@@ -348,6 +370,9 @@ impl PipelineOrchestrator {
         &mut self,
         events: &broadcast::Sender<PipelineEvent>,
     ) -> Result<Option<Vec<f32>>> {
+        let utt_id = self.current_utt_id.take().unwrap_or_else(trace_log::next_utt_id);
+        let dir = self.direction.as_str();
+
         if self.utterance.len() < self.min_utterance_samples {
             self.utterance.clear();
             self.vad.reset();
@@ -369,6 +394,7 @@ impl PipelineOrchestrator {
             .take()
             .map(|t| t.elapsed().as_millis())
             .unwrap_or(0);
+        let audio_ms = ((pcm.len() as f32 / 16.0).round() as u32).max(1);
 
         let total_start = Instant::now();
 
@@ -377,7 +403,8 @@ impl PipelineOrchestrator {
             Ok(t) => t,
             Err(err) => {
                 let message = format!("STT failed: {err:#}");
-                tracing::error!(direction = self.direction.as_str(), %message);
+                tracing::error!(direction = dir, %message);
+                trace_log::stage_error(utt_id, dir, &message);
                 let _ = events.send(PipelineEvent::Error {
                     direction: self.direction,
                     message,
@@ -390,10 +417,20 @@ impl PipelineOrchestrator {
         let text = transcript.text.trim().to_string();
         if text.is_empty() {
             let message = format!(
-                "STT empty ({} ms audio) — speak louder/longer, then pause",
-                (pcm.len() as f32 / 16.0).round() as u32
+                "STT empty ({audio_ms} ms audio) — ignored (silence/noise or filtered hallucination)"
             );
-            tracing::warn!(direction = self.direction.as_str(), %message);
+            tracing::warn!(direction = dir, %message);
+            trace_log::stage_error(utt_id, dir, &message);
+            let _ = events.send(PipelineEvent::Error {
+                direction: self.direction,
+                message,
+            });
+            return Ok(None);
+        }
+        if looks_like_stt_hallucination(&text) {
+            let message = format!("STT hallucination filtered: \"{text}\"");
+            tracing::warn!(direction = dir, utt_id, %message);
+            trace_log::stage_error(utt_id, dir, &message);
             let _ = events.send(PipelineEvent::Error {
                 direction: self.direction,
                 message,
@@ -401,15 +438,18 @@ impl PipelineOrchestrator {
             return Ok(None);
         }
 
+        trace_log::stage_stt(utt_id, dir, stt_ms, &text, audio_ms);
         tracing::info!(
-            direction = self.direction.as_str(),
+            direction = dir,
+            utt_id,
             stt_ms,
             transcript = %text,
             "2/4 STT heard"
         );
+        eprintln!(">>> [2] STT ({stt_ms} ms): {text}");
         let _ = events.send(PipelineEvent::Stage {
             direction: self.direction,
-            stage: "2 STT".into(),
+            stage: "2 STT (español)".into(),
             detail: format!("\"{text}\" ({stt_ms} ms)"),
             elapsed_ms: stt_ms,
         });
@@ -439,7 +479,8 @@ impl PipelineOrchestrator {
                 Ok(t) => t.trim().to_string(),
                 Err(err) => {
                     let message = format!("Translation failed: {err:#}");
-                    tracing::error!(direction = self.direction.as_str(), %message);
+                    tracing::error!(direction = dir, %message);
+                    trace_log::stage_error(utt_id, dir, &message);
                     let _ = events.send(PipelineEvent::Error {
                         direction: self.direction,
                         message,
@@ -450,25 +491,25 @@ impl PipelineOrchestrator {
             translate_ms = tr_start.elapsed().as_millis();
 
             if translated.is_empty() {
-                tracing::debug!(
-                    direction = self.direction.as_str(),
-                    "skipping empty translation"
-                );
+                tracing::debug!(direction = dir, "skipping empty translation");
                 if !want_audio && !want_subs && !want_notes_tr {
                     return Ok(None);
                 }
             } else {
+                trace_log::stage_translate(utt_id, dir, translate_ms, &text, &translated);
                 tracing::info!(
-                    direction = self.direction.as_str(),
+                    direction = dir,
+                    utt_id,
                     translate_ms,
                     transcript = %text,
                     translation = %translated,
                     "3/4 translated"
                 );
+                eprintln!(">>> [3] EN ({translate_ms} ms): {translated}");
                 let _ = events.send(PipelineEvent::Stage {
                     direction: self.direction,
-                    stage: "3 translate".into(),
-                    detail: format!("\"{text}\" → \"{translated}\" ({translate_ms} ms)"),
+                    stage: "3 EN (traducción)".into(),
+                    detail: format!("\"{translated}\" ({translate_ms} ms)"),
                     elapsed_ms: translate_ms,
                 });
                 if want_notes_tr || want_subs || want_audio {
@@ -489,7 +530,8 @@ impl PipelineOrchestrator {
                 Ok(a) => a,
                 Err(err) => {
                     let message = format!("TTS failed: {err:#}");
-                    tracing::error!(direction = self.direction.as_str(), %message);
+                    tracing::error!(direction = dir, %message);
+                    trace_log::stage_error(utt_id, dir, &message);
                     let _ = events.send(PipelineEvent::Error {
                         direction: self.direction,
                         message,
@@ -500,9 +542,10 @@ impl PipelineOrchestrator {
             tts_ms = tts_start.elapsed().as_millis();
 
             apply_gain_and_limit(&mut audio.samples, self.output_gain, self.soft_limiter);
+            let pcm_len = audio.samples.len();
 
             let tts_duration = Duration::from_secs_f64(
-                audio.samples.len() as f64 / f64::from(PIPELINE_SAMPLE_RATE),
+                pcm_len as f64 / f64::from(PIPELINE_SAMPLE_RATE),
             );
             match self.direction {
                 PipelineDirection::Outbound => self.echo_gate.notify_outbound_tts(tts_duration),
@@ -510,24 +553,39 @@ impl PipelineOrchestrator {
             }
             out_pcm = Some(audio.samples);
 
+            trace_log::stage_tts_sent(utt_id, dir, tts_ms, &translated, pcm_len);
             tracing::info!(
-                direction = self.direction.as_str(),
+                direction = dir,
+                utt_id,
                 tts_ms,
                 translation = %translated,
                 "4/4 TTS sent to virtual mic (Slack)"
             );
+            eprintln!(">>> [4] ENVIADO a Slack ({tts_ms} ms): {translated}");
             let _ = events.send(PipelineEvent::Stage {
                 direction: self.direction,
-                stage: "4 sent".into(),
-                detail: format!("TTS \"{translated}\" → cable ({tts_ms} ms)"),
+                stage: "4 ENVIADO (inglés)".into(),
+                detail: format!("\"{translated}\" → cable ({tts_ms} ms)"),
                 elapsed_ms: tts_ms,
             });
         }
 
         let total_ms = total_start.elapsed().as_millis();
+        trace_log::stage_done(
+            utt_id,
+            dir,
+            vad_ms,
+            stt_ms,
+            translate_ms,
+            tts_ms,
+            total_ms,
+            &text,
+            &translated,
+        );
 
         tracing::info!(
-            direction = self.direction.as_str(),
+            direction = dir,
+            utt_id,
             vad_ms,
             stt_ms,
             translate_ms,
@@ -549,6 +607,90 @@ impl PipelineOrchestrator {
 
         Ok(out_pcm)
     }
+}
+
+fn frame_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = samples.iter().map(|s| s * s).sum();
+    (sum / samples.len() as f32).sqrt()
+}
+
+/// Drop classic Whisper noise hallucinations and stutter loops
+/// (e.g. "fantasía," repeated 50× for 1s of audio → "fantasy" on Slack).
+/// Never drop real short greetings like "hola"/"gracias".
+fn looks_like_stt_hallucination(text: &str) -> bool {
+    let n = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '¡' | '!' | '¿' | '?' | '.' | ',' | '"' | '\''))
+        .to_lowercase();
+    let n = n
+        .replace('á', "a")
+        .replace('é', "e")
+        .replace('í', "i")
+        .replace('ó', "o")
+        .replace('ú', "u");
+    if matches!(
+        n.as_str(),
+        "thanks for watching"
+            | "subtitles by"
+            | "subtitulos"
+            | "subtitulos por la comunidad"
+            | "amen"
+            | "mm"
+            | "mmm"
+            | "uh"
+            | "um"
+            | "graco"
+            | "un otro"
+            | "no puse nada"
+    ) || n.chars().count() <= 1
+    {
+        return true;
+    }
+    is_repetition_loop(&n) || is_repetition_loop(text)
+}
+
+fn is_repetition_loop(text: &str) -> bool {
+    let tokens: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            t.to_lowercase()
+                .replace('á', "a")
+                .replace('é', "e")
+                .replace('í', "i")
+                .replace('ó', "o")
+                .replace('ú', "u")
+        })
+        .collect();
+    if tokens.len() < 4 {
+        return false;
+    }
+    let mut run = 1usize;
+    let mut max_run = 1usize;
+    for i in 1..tokens.len() {
+        if tokens[i] == tokens[i - 1] {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 1;
+        }
+    }
+    if max_run >= 4 {
+        return true;
+    }
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for t in &tokens {
+        *counts.entry(t.as_str()).or_default() += 1;
+    }
+    if let Some((_, &cnt)) = counts.iter().max_by_key(|(_, c)| *c) {
+        if cnt >= 4 && (cnt as f32) / (tokens.len() as f32) >= 0.45 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Spawn a pipeline worker that reads capture chunks and writes TTS PCM.
@@ -647,6 +789,15 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::controls::FeatureControls;
+
+    #[test]
+    fn filters_whisper_stutter_loops() {
+        let looped = "fantasía, ".repeat(40);
+        assert!(looks_like_stt_hallucination(&looped));
+        assert!(looks_like_stt_hallucination("ay ay ay ay ay ay ay"));
+        assert!(!looks_like_stt_hallucination("falta velocidad"));
+        assert!(!looks_like_stt_hallucination("hola"));
+    }
 
     #[tokio::test]
     async fn silent_chunks_produce_no_tts() {

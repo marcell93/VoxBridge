@@ -1,0 +1,6 @@
+c:\Users\PC\Documents\Dev\VoxBridge\scripts\piper_http_server.py:33: DeprecationWarning: The 'piper' package was renamed to 'piper_tts'; 'import piper' will stop working in piper 2.0
+  from piper import PiperVoice
+INFO:     Started server process [2784]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8081 (Press CTRL+C to quit)

@@ -10,6 +10,7 @@ use crate::pipeline::subtitles::spawn_subtitle_logger;
 use crate::pipeline::{
     spawn_inbound_pipeline_worker, spawn_pipeline_worker, PipelineDirection, PipelineEvent,
 };
+use crate::trace_log;
 use anyhow::{Context, Result};
 use cpal::Stream;
 use std::path::PathBuf;
@@ -76,6 +77,15 @@ impl BridgeSession {
 
         let mut streams = Vec::new();
         let mut workers = Vec::new();
+
+        let trace_path = config
+            .trace_log
+            .clone()
+            .unwrap_or_else(|| "voxbridge-trace.jsonl".into());
+        match trace_log::init_trace(&trace_path) {
+            Ok(path) => tracing::info!(path = %path.display(), "utterance trace enabled"),
+            Err(err) => tracing::warn!(error = %err, path = %trace_path, "failed to open trace log"),
+        }
 
         let jsonl = config.subtitle_log.as_ref().map(PathBuf::from);
         let srt = config.subtitle_srt.as_ref().map(PathBuf::from);
@@ -193,6 +203,7 @@ impl BridgeSession {
         self.events_tx.take();
         // Must drop streams on the thread that created them.
         self._streams.clear();
+        trace_log::close_trace();
         ShutdownPending {
             workers: std::mem::take(&mut self.workers),
         }

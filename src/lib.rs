@@ -11,6 +11,9 @@ pub mod pipeline;
 pub mod session;
 pub mod setup_audio;
 pub mod setup_local;
+pub mod enrollment;
+pub mod feedback;
+pub mod trace_log;
 
 #[cfg(feature = "gui")]
 pub mod gui;

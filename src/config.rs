@@ -35,6 +35,9 @@ pub struct Config {
     /// Optional Markdown path for call notes.
     #[serde(default)]
     pub notes_path: Option<String>,
+    /// Append-only JSONL with every pipeline stage (STT/MT/TTS timings + text).
+    #[serde(default)]
+    pub trace_log: Option<String>,
     /// Default on/off state for GUI / runtime feature toggles.
     #[serde(default)]
     pub features: FeatureDefaults,
@@ -323,6 +326,7 @@ impl Default for Config {
             subtitle_log: Some("voxbridge-subtitles.jsonl".into()),
             subtitle_srt: Some("voxbridge-subtitles.srt".into()),
             notes_path: Some("voxbridge-notes.md".into()),
+            trace_log: Some("voxbridge-trace.jsonl".into()),
             features: FeatureDefaults::default(),
         }
     }

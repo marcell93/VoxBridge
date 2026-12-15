@@ -9,6 +9,12 @@ use crate::audio::windows_routing::{
 };
 use crate::config::Config;
 use crate::controls::FeatureControls;
+use crate::enrollment::{
+    append_enrollment_gold, collect_training_snapshot, persist_vad_threshold,
+    rebuild_voice_reference_async, text_similarity, voice_reference_status, TrainingSnapshot,
+    VoiceProfile, MATCH_THRESHOLD, READY_AFTER_GOOD,
+};
+use crate::feedback::{self, corrections_path};
 use crate::pipeline::PipelineEvent;
 use crate::session::{BridgeSession, SessionMode};
 use crate::setup_audio::run_setup_audio;
@@ -55,6 +61,33 @@ struct GuiApp {
     force_quit: bool,
     cable: CableStatus,
     routing_note: String,
+    /// Last outbound STT text (for confirm / correct UI).
+    last_stt: Option<String>,
+    /// Last outbound English translation.
+    last_en: Option<String>,
+    /// Editable correction when the user marks STT as wrong.
+    correction_draft: String,
+    feedback_note: String,
+    /// Voice enrollment: read phrases until the system "knows" your speech.
+    enrollment_active: bool,
+    voice_profile: VoiceProfile,
+    enrollment_note: String,
+    /// Remember audio_translation state to restore after enrollment.
+    enrollment_saved_audio_tx: Option<bool>,
+    /// Side-process trainer (does not touch the live audio path).
+    trainer_child: Option<std::process::Child>,
+    trainer_note: String,
+    training_snap: TrainingSnapshot,
+    training_snap_at: std::time::Instant,
+    /// Import audio/video + SRT/VTT as labeled training clips.
+    import_media_path: String,
+    import_subs_path: String,
+    import_note: String,
+    import_rx: Option<std_mpsc::Receiver<String>>,
+    /// YouTube search → download audio+subs → import (domain vocab, not your voice).
+    yt_query: String,
+    yt_note: String,
+    yt_rx: Option<std_mpsc::Receiver<String>>,
 }
 
 impl GuiApp {
@@ -149,7 +182,375 @@ impl GuiApp {
                 override_active: false,
             }),
             routing_note: String::new(),
+            last_stt: None,
+            last_en: None,
+            correction_draft: String::new(),
+            feedback_note: String::new(),
+            enrollment_active: false,
+            voice_profile: VoiceProfile::load(),
+            enrollment_note: String::new(),
+            enrollment_saved_audio_tx: None,
+            trainer_child: None,
+            trainer_note: String::new(),
+            training_snap: collect_training_snapshot(&VoiceProfile::load()),
+            training_snap_at: std::time::Instant::now(),
+            import_media_path: String::new(),
+            import_subs_path: String::new(),
+            import_note: String::new(),
+            import_rx: None,
+            yt_query: "español slack deploy pull request reunión".into(),
+            yt_note: String::new(),
+            yt_rx: None,
         })
+    }
+
+    fn poll_subtitle_import(&mut self) {
+        let done = self
+            .import_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(msg) = done {
+            self.import_note = msg;
+            self.import_rx = None;
+            self.training_snap = collect_training_snapshot(&self.voice_profile);
+            self.training_snap_at = std::time::Instant::now();
+        }
+        let yt_done = self.yt_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(msg) = yt_done {
+            self.yt_note = msg;
+            self.yt_rx = None;
+            self.training_snap = collect_training_snapshot(&self.voice_profile);
+            self.training_snap_at = std::time::Instant::now();
+        }
+    }
+
+    fn run_youtube_fetch(&mut self) {
+        let query = self.yt_query.trim().to_string();
+        if query.is_empty() {
+            self.yt_note = "Escribí una búsqueda (mejor en español, temas de tu día a día).".into();
+            return;
+        }
+        if self.yt_rx.is_some() {
+            self.yt_note = "Ya hay una descarga YouTube en curso…".into();
+            return;
+        }
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/fetch_youtube_training.py");
+        if !script.is_file() {
+            self.yt_note = format!("No encuentro {}", script.display());
+            return;
+        }
+        let py = std::env::var("VOXBRIDGE_PYTHON").unwrap_or_else(|_| {
+            r"C:\Users\PC\AppData\Local\Python\pythoncore-3.14-64\python.exe".into()
+        });
+        self.yt_note = format!("Buscando en YouTube: «{query}» (máx. 2 videos)…");
+        let (tx, rx) = std_mpsc::channel::<String>();
+        self.yt_rx = Some(rx);
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new(&py);
+            cmd.arg(&script)
+                .arg(&query)
+                .arg("--max")
+                .arg("2")
+                .arg("--max-min")
+                .arg("10")
+                .arg("--max-cues")
+                .arg("80")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .env("PYTHONPATH", r"D:\Dev\voxbridge-yt-pkgs");
+            let out = cmd.output();
+            let msg = match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let tail = stdout
+                        .lines()
+                        .chain(stderr.lines())
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    if o.status.success() {
+                        format!("YouTube OK — {tail}")
+                    } else {
+                        format!("YouTube falló ({}) — {tail}", o.status)
+                    }
+                }
+                Err(err) => format!("No se pudo lanzar fetch YouTube: {err}"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn run_subtitle_import(&mut self) {
+        let media = self.import_media_path.trim().to_string();
+        let subs = self.import_subs_path.trim().to_string();
+        if media.is_empty() || subs.is_empty() {
+            self.import_note =
+                "Indicá la ruta del audio/video y del .srt/.vtt (podés pegarlas).".into();
+            return;
+        }
+        if self.import_rx.is_some() {
+            self.import_note = "Ya hay un import en curso…".into();
+            return;
+        }
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/import_subtitled_audio.py");
+        if !script.is_file() {
+            self.import_note = format!("No encuentro {}", script.display());
+            return;
+        }
+        let py = std::env::var("VOXBRIDGE_PYTHON").unwrap_or_else(|_| {
+            r"C:\Users\PC\AppData\Local\Python\pythoncore-3.14-64\python.exe".into()
+        });
+        self.import_note = format!("Importando «{media}» + «{subs}»…");
+        let (tx, rx) = std_mpsc::channel::<String>();
+        self.import_rx = Some(rx);
+        std::thread::spawn(move || {
+            let out = std::process::Command::new(&py)
+                .arg(&script)
+                .arg(&media)
+                .arg(&subs)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output();
+            let msg = match out {
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let tail = stdout
+                        .lines()
+                        .chain(stderr.lines())
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    if o.status.success() {
+                        format!("Import OK — {tail}")
+                    } else {
+                        format!("Import falló ({}) — {tail}", o.status)
+                    }
+                }
+                Err(err) => format!("No se pudo lanzar import: {err}"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn refresh_training_snap_if_due(&mut self) {
+        self.poll_subtitle_import();
+        if self.training_snap_at.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+        // Keep profile numbers fresh too.
+        self.voice_profile = VoiceProfile::load();
+        self.training_snap = collect_training_snapshot(&self.voice_profile);
+        self.training_snap_at = std::time::Instant::now();
+    }
+
+    fn ensure_background_trainer(&mut self) {
+        if let Some(child) = self.trainer_child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return, // still running
+                Ok(Some(status)) => {
+                    self.trainer_note = format!("Trainer salió ({status}) — reiniciando…");
+                    self.trainer_child = None;
+                }
+                Err(_) => self.trainer_child = None,
+            }
+        }
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/voice_trainer_worker.py");
+        let py = std::env::var("VOXBRIDGE_PYTHON").unwrap_or_else(|_| {
+            r"C:\Users\PC\AppData\Local\Python\pythoncore-3.14-64\python.exe".into()
+        });
+        match std::process::Command::new(&py)
+            .arg(&script)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                self.trainer_note =
+                    "Entrenamiento en 2º plano activo (no interfiere con la llamada).".into();
+                self.trainer_child = Some(child);
+            }
+            Err(err) => {
+                self.trainer_note = format!("No se pudo iniciar trainer: {err}");
+            }
+        }
+    }
+
+    fn stop_background_trainer(&mut self) {
+        if let Some(mut child) = self.trainer_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.trainer_note = "Trainer detenido.".into();
+    }
+
+    fn start_enrollment(&mut self) {
+        if !matches!(self.session, SessionSlot::Running(_)) {
+            self.start_engine();
+        }
+        self.ensure_background_trainer();
+        if self.enrollment_saved_audio_tx.is_none() {
+            self.enrollment_saved_audio_tx = Some(self.controls.audio_translation());
+            // Don't send calibration phrases into Slack.
+            self.controls.set_audio_translation(false);
+        }
+        self.enrollment_active = true;
+        // Fresh calibration: new phrases only. Explicit "repaso" enables review_mode.
+        if self.voice_profile.all_mastered() && !self.voice_profile.review_mode {
+            self.enrollment_note =
+                "Ya completaste todas las frases. Usá «Repaso opcional» si querés repetir.".into();
+            self.status = "Calibración completa — repaso opcional.".into();
+        } else if let Some(phrase) = self.voice_profile.current_phrase() {
+            self.enrollment_note = format!("Leé en voz clara: «{phrase}»");
+            self.status = "Calibración de voz — leé la frase en pantalla.".into();
+        } else {
+            self.enrollment_note = "No hay frases pendientes.".into();
+        }
+    }
+
+    fn stop_enrollment(&mut self) {
+        self.enrollment_active = false;
+        if let Some(prev) = self.enrollment_saved_audio_tx.take() {
+            self.controls.set_audio_translation(prev);
+        }
+        let _ = self.voice_profile.save();
+        self.enrollment_note = if self.voice_profile.calibrated {
+            "Calibración pausada — perfil guardado.".into()
+        } else {
+            "Calibración pausada. Podés seguir cuando quieras.".into()
+        };
+    }
+
+    fn on_enrollment_transcript(&mut self, heard: &str) {
+        if !self.enrollment_active || heard.trim().is_empty() {
+            return;
+        }
+        // Never let enrollment IO crash the window (was: blocking HTTP on UI thread).
+        if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.on_enrollment_transcript_inner(heard);
+        })) {
+            self.enrollment_note = format!("Error en calibración (recuperado): {err:?}");
+            tracing::error!(?err, "enrollment panic caught");
+        }
+    }
+
+    fn on_enrollment_transcript_inner(&mut self, heard: &str) {
+        let Some(expected) = self.voice_profile.current_phrase().map(|s| s.to_string()) else {
+            self.enrollment_note =
+                "No hay más frases nuevas. Activá «Repaso opcional» solo si querés repetir.".into();
+            self.enrollment_active = false;
+            return;
+        };
+        let score = text_similarity(heard, &expected);
+        self.voice_profile.attempts += 1;
+
+        if score >= MATCH_THRESHOLD {
+            self.voice_profile.good_matches += 1;
+            self.voice_profile.advance_after_success(&expected);
+            let _ = append_enrollment_gold(heard, &expected);
+            let _ = feedback::label_whisper_clip(&expected, true);
+            // Background trainer consolidates clips → voice pack (not weight retrain).
+            self.ensure_background_trainer();
+            rebuild_voice_reference_async();
+            self.training_snap_at = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(3))
+                .unwrap_or_else(std::time::Instant::now);
+
+            if self.voice_profile.good_matches >= READY_AFTER_GOOD {
+                self.voice_profile.calibrated = true;
+                if let Some(thr) = self.compute_suggested_vad() {
+                    self.voice_profile.suggested_vad_threshold = Some(thr);
+                    if let Err(err) = persist_vad_threshold(&self.config_path, thr) {
+                        self.enrollment_note = format!("Perfil listo, pero VAD no se guardó: {err}");
+                    } else if let Ok(cfg) = Config::load(&self.config_path) {
+                        self.config = cfg;
+                    }
+                }
+            }
+
+            let _ = self.voice_profile.save();
+            let pct = (score * 100.0).round() as i32;
+            if self.voice_profile.all_mastered() && !self.voice_profile.review_mode {
+                self.enrollment_note = format!(
+                    "Bien ({pct}%). Completaste todas las frases nuevas ({}). El trainer en 2º plano actualiza el pack; no reentrena pesos en vivo.",
+                    self.voice_profile.progress_label()
+                );
+                self.enrollment_active = false;
+                if let Some(prev) = self.enrollment_saved_audio_tx.take() {
+                    self.controls.set_audio_translation(prev);
+                }
+            } else if let Some(next) = self.voice_profile.current_phrase() {
+                self.enrollment_note = format!(
+                    "Bien ({pct}%). Siguiente: «{next}» — {}",
+                    self.voice_profile.progress_label()
+                );
+            } else {
+                self.enrollment_note = format!("Bien ({pct}%). {}", self.voice_profile.progress_label());
+            }
+        } else {
+            let _ = self.voice_profile.save();
+            let pct = (score * 100.0).round() as i32;
+            self.enrollment_note =
+                format!("Te oí «{heard}» ({pct}%). Repetí: «{expected}»");
+        }
+    }
+
+    fn compute_suggested_vad(&self) -> Option<f32> {
+        let samples = &self.voice_profile.rms_samples;
+        if samples.len() < 3 {
+            return Some(0.012);
+        }
+        let mut v = samples.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = v[v.len() / 2];
+        // Threshold ~45% of median speech RMS, clamped.
+        Some((median * 0.45).clamp(0.008, 0.03))
+    }
+
+    fn corrections_file(&self) -> PathBuf {
+        corrections_path(None)
+    }
+
+    fn save_feedback(&mut self, ok: bool, correct: &str) {
+        let heard = self.last_stt.clone().unwrap_or_default();
+        if heard.is_empty() && correct.trim().is_empty() {
+            self.feedback_note = "Nada que confirmar todavía.".into();
+            return;
+        }
+        let correct = if correct.trim().is_empty() {
+            heard.as_str()
+        } else {
+            correct.trim()
+        };
+        match feedback::append_correction(self.corrections_file(), &heard, correct, ok) {
+            Ok(()) => {
+                // Also label the WAV clip saved in parallel during the call.
+                let _ = feedback::label_whisper_clip(correct, ok);
+                self.feedback_note = if ok {
+                    format!("OK → dataset + prompt: \"{correct}\"")
+                } else {
+                    format!(
+                        "Corregido → dataset (voxbridge-clips) + prompt: \"{heard}\" → \"{correct}\""
+                    )
+                };
+                if !ok {
+                    self.last_stt = Some(correct.to_string());
+                    self.correction_draft.clear();
+                }
+            }
+            Err(err) => self.feedback_note = format!("No se pudo guardar feedback: {err}"),
+        }
     }
 
     fn refresh_cable_status(&mut self) {
@@ -259,25 +660,46 @@ impl GuiApp {
     }
 
     fn poll_events(&mut self) {
-        let Some(rx) = self.events.as_mut() else {
-            return;
-        };
-        while let Ok(ev) = rx.try_recv() {
+        let mut batch = Vec::new();
+        if let Some(rx) = self.events.as_mut() {
+            while let Ok(ev) = rx.try_recv() {
+                batch.push(ev);
+            }
+        }
+        for ev in batch {
+            match &ev {
+                PipelineEvent::Transcript { direction, text }
+                    if *direction == crate::pipeline::PipelineDirection::Outbound =>
+                {
+                    self.last_stt = Some(text.clone());
+                    self.correction_draft = text.clone();
+                    self.feedback_note.clear();
+                    if self.enrollment_active {
+                        self.on_enrollment_transcript(text);
+                    }
+                }
+                PipelineEvent::Translation { direction, text }
+                    if *direction == crate::pipeline::PipelineDirection::Outbound =>
+                {
+                    self.last_en = Some(text.clone());
+                }
+                _ => {}
+            }
             let line = match ev {
                 PipelineEvent::Transcript { direction, text } => {
-                    format!("[{}] STT: {text}", direction.as_str())
+                    format!("[{}] STT (ES): {text}", direction.as_str())
                 }
                 PipelineEvent::PartialTranscript { direction, text } => {
                     format!("[{}] STT~ {text}", direction.as_str())
                 }
                 PipelineEvent::Translation { direction, text } => {
-                    format!("[{}] TR : {text}", direction.as_str())
+                    format!("[{}] ENVIADO (EN): {text}", direction.as_str())
                 }
                 PipelineEvent::Latency {
                     direction,
                     total_ms,
                     ..
-                } => format!("[{}] {} ms", direction.as_str(), total_ms),
+                } => format!("[{}] total {total_ms} ms", direction.as_str()),
                 PipelineEvent::Error { direction, message } => {
                     format!("[{}] ERR: {message}", direction.as_str())
                 }
@@ -286,7 +708,10 @@ impl GuiApp {
                     stage,
                     detail,
                     elapsed_ms,
-                } => format!("[{}] {stage}: {detail} ({elapsed_ms} ms)", direction.as_str()),
+                } => format!(
+                    "[{}] {stage}: {detail} ({elapsed_ms} ms)",
+                    direction.as_str()
+                ),
             };
             self.last_lines.push(line);
             if self.last_lines.len() > 40 {
@@ -361,6 +786,10 @@ impl eframe::App for GuiApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false; 2])
+                .id_salt("main_scroll")
+                .show(ui, |ui| {
             ui.add_space(12.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -452,7 +881,7 @@ impl eframe::App for GuiApp {
             );
             ui.label(
                 RichText::new(
-                    "Voice: Piper is a synthetic English voice (not a clone of yours yet). Voice cloning is next.",
+                    "Voice: Piper = synthetic. Calibration builds your voice sample (voxbridge-voice-ref.wav) for clone TTS when enabled.",
                 )
                 .size(11.0)
                 .color(Color32::from_gray(130)),
@@ -685,20 +1114,350 @@ impl eframe::App for GuiApp {
             }
 
             ui.add_space(10.0);
+            self.refresh_training_snap_if_due();
+            let snap = &self.training_snap;
+            ui.label(RichText::new("Entrenamiento del modelo").strong().size(14.0));
+            ui.label(
+                RichText::new(format!(
+                    "Nivel: {} — {:.0}% (calibración + dataset + pack; pesos Whisper aparte)",
+                    snap.level_label(),
+                    snap.overall_pct() * 100.0
+                ))
+                .size(12.0)
+                .color(Color32::from_rgb(30, 100, 70)),
+            );
+            let overall = snap.overall_pct();
+            ui.add(
+                egui::ProgressBar::new(overall)
+                    .text(format!("Avance general {:.0}%", overall * 100.0)),
+            );
+            let calib = (snap.good_matches as f32 / READY_AFTER_GOOD as f32).min(1.0);
+            ui.add(
+                egui::ProgressBar::new(calib).text(format!(
+                    "Calibración voz {}/{} aciertos",
+                    snap.good_matches, READY_AFTER_GOOD
+                )),
+            );
+            let data = (snap.labeled_clips as f32 / 50.0).min(1.0);
+            ui.add(egui::ProgressBar::new(data).text(format!(
+                "Dataset etiquetado {}/50 (meta fine-tune)",
+                snap.labeled_clips
+            )));
+            ui.label(
+                RichText::new(format!(
+                    "Audios guardados: {} · Correcciones: {} · Frases en pack: {} · Banco calibración: {}/{}{}",
+                    snap.wav_clips,
+                    snap.corrections,
+                    snap.pack_phrases,
+                    snap.personal_phrases,
+                    snap.phrase_bank,
+                    if snap.finetune_queued {
+                        " · Fine-tune de pesos: ENCOLADO"
+                    } else {
+                        " · Fine-tune de pesos: no (solo pack ligero)"
+                    }
+                ))
+                .size(11.0)
+                .color(Color32::from_gray(110)),
+            );
+            if self.trainer_child.is_some() {
+                ui.colored_label(
+                    Color32::from_rgb(40, 110, 160),
+                    "Trainer 2º plano: activo",
+                );
+            }
+
+            ui.add_space(6.0);
+            let (ref_ok, ref_sec) = voice_reference_status();
+            if ref_ok {
+                ui.colored_label(
+                    Color32::from_rgb(40, 120, 60),
+                    format!(
+                        "Muestra de tu voz lista ({ref_sec:.1}s) → voxbridge-voice-ref.wav (para clonar al hablar inglés)"
+                    ),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Muestra de voz: incompleta — calibrá más frases para clonar tu timbre (Piper sigue siendo sintético hasta activar clone TTS).",
+                    )
+                    .size(11.0)
+                    .color(Color32::from_gray(110)),
+                );
+            }
+            if ui
+                .button("Actualizar muestra de voz")
+                .on_hover_text("Junta clips etiquetados en una referencia para TTS con clonado")
+                .clicked()
+            {
+                rebuild_voice_reference_async();
+                self.enrollment_note =
+                    "Actualizando voxbridge-voice-ref.wav en segundo plano…".into();
+            }
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Importar audio + subtítulos").strong().size(14.0));
+            ui.label(
+                RichText::new(
+                    "Pegá un audio/video tuyo y un .srt/.vtt alineado. Cada subtítulo vira clip etiquetado (palabras exactas) → léxico ya; pesos Whisper con fine-tune después.",
+                )
+                .size(11.0)
+                .color(Color32::from_gray(120)),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Audio/video:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.import_media_path)
+                        .desired_width(280.0)
+                        .hint_text(r"C:\ruta\mi_voz.wav"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Subtítulos:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.import_subs_path)
+                        .desired_width(280.0)
+                        .hint_text(r"C:\ruta\subs.srt"),
+                );
+            });
+            if ui
+                .button("Importar al dataset")
+                .on_hover_text("scripts/import_subtitled_audio.py (usa ffmpeg)")
+                .clicked()
+            {
+                self.run_subtitle_import();
+            }
+            if !self.import_note.is_empty() {
+                ui.label(
+                    RichText::new(&self.import_note)
+                        .size(11.0)
+                        .color(Color32::from_gray(100)),
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("Buscar ejemplos en YouTube").strong().size(14.0));
+            ui.label(
+                RichText::new(
+                    "Descarga 1–2 videos con subtítulos y los mete al dataset. Sirve para vocabulario de dominio; NO es tu voz (para eso, calibración o tus audios).",
+                )
+                .size(11.0)
+                .color(Color32::from_gray(120)),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Búsqueda:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.yt_query)
+                        .desired_width(280.0)
+                        .hint_text("español reunión slack deploy"),
+                );
+            });
+            if ui
+                .button("Buscar e importar (YouTube)")
+                .on_hover_text("scripts/fetch_youtube_training.py — yt-dlp + ffmpeg")
+                .clicked()
+            {
+                self.run_youtube_fetch();
+            }
+            if !self.yt_note.is_empty() {
+                ui.label(
+                    RichText::new(&self.yt_note)
+                        .size(11.0)
+                        .color(Color32::from_gray(100)),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Calibrar mi voz").strong().size(14.0));
+            ui.label(
+                RichText::new(
+                    "Guarda audio+texto y ajusta prompt/VAD. El trainer en 2º plano consolida el pack. No reentrena pesos de Whisper en vivo (eso sería un fine-tune offline).",
+                )
+                .size(11.0)
+                .color(Color32::from_gray(120)),
+            );
+            if self.voice_profile.calibrated {
+                ui.colored_label(
+                    Color32::from_rgb(40, 120, 60),
+                    format!(
+                        "Perfil listo — {}",
+                        self.voice_profile.progress_label()
+                    ),
+                );
+            } else {
+                ui.label(format!(
+                    "Progreso: {} ({:.0}%)",
+                    self.voice_profile.progress_label(),
+                    self.voice_profile.readiness_pct() * 100.0
+                ));
+            }
+            if self.enrollment_active {
+                if let Some(phrase) = self.voice_profile.current_phrase() {
+                    ui.label(
+                        RichText::new(format!("Leé ahora: «{phrase}»"))
+                            .size(15.0)
+                            .color(Color32::from_rgb(20, 80, 140)),
+                    );
+                }
+            }
+            ui.horizontal(|ui| {
+                if self.enrollment_active {
+                    if ui.button("Pausar calibración").clicked() {
+                        self.stop_enrollment();
+                    }
+                    if ui
+                        .button("Saltar frase")
+                        .on_hover_text("Pasá a la siguiente sin forzar acierto")
+                        .clicked()
+                    {
+                        self.voice_profile.skip_current();
+                        let _ = self.voice_profile.save();
+                        self.enrollment_note = match self.voice_profile.current_phrase() {
+                            Some(p) => format!("Siguiente: «{p}»"),
+                            None => "No hay más frases nuevas.".into(),
+                        };
+                    }
+                } else {
+                    if !self.voice_profile.all_mastered()
+                        && ui
+                            .button(if self.voice_profile.calibrated {
+                                "Seguir con frases nuevas"
+                            } else {
+                                "Empezar calibración (leer frases)"
+                            })
+                            .on_hover_text("No repite frases ya acertadas")
+                            .clicked()
+                    {
+                        self.voice_profile.review_mode = false;
+                        let _ = self.voice_profile.save();
+                        self.start_enrollment();
+                    }
+                    if self.voice_profile.all_mastered()
+                        && ui
+                            .button("Repaso opcional (mismas frases)")
+                            .on_hover_text(
+                                "Solo si querés más samples: vuelve a pedir frases ya hechas (no es un bug)",
+                            )
+                            .clicked()
+                    {
+                        self.voice_profile.review_mode = true;
+                        self.voice_profile.phrase_index = 0;
+                        let _ = self.voice_profile.save();
+                        self.start_enrollment();
+                    }
+                }
+            });
+            if !self.enrollment_note.is_empty() {
+                ui.label(
+                    RichText::new(&self.enrollment_note)
+                        .size(12.0)
+                        .color(Color32::from_gray(100)),
+                );
+            }
+            ui.horizontal(|ui| {
+                let trainer_on = self.trainer_child.is_some();
+                if trainer_on {
+                    if ui.button("Detener trainer 2º plano").clicked() {
+                        self.stop_background_trainer();
+                    }
+                } else if ui
+                    .button("Entrenamiento en 2º plano")
+                    .on_hover_text(
+                        "Proceso aparte: pack ligero (~segundos) siempre; fine-tune de pesos solo tras ~5 min sin hablar (y si está habilitado)",
+                    )
+                    .clicked()
+                {
+                    self.ensure_background_trainer();
+                }
+            });
+            if !self.trainer_note.is_empty() {
+                ui.label(
+                    RichText::new(&self.trainer_note)
+                        .size(11.0)
+                        .color(Color32::from_gray(110)),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Última frase").strong().size(14.0));
+            ui.label(
+                RichText::new(
+                    "Cada frase se guarda en voxbridge-clips/ (dataset en paralelo). ✓/✗ etiqueta el audio; el fine-tune real es después.",
+                )
+                .size(11.0)
+                .color(Color32::from_gray(120)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("ES:");
+                ui.label(
+                    RichText::new(self.last_stt.as_deref().unwrap_or("—"))
+                        .color(Color32::from_rgb(40, 90, 160)),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("EN:");
+                ui.label(
+                    RichText::new(self.last_en.as_deref().unwrap_or("—"))
+                        .color(Color32::from_rgb(40, 130, 70)),
+                );
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.correction_draft)
+                    .hint_text("Si estuvo mal, escribí lo que dijiste…")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.last_stt.is_some(),
+                        egui::Button::new(RichText::new("Bien ✓").color(Color32::from_rgb(30, 120, 50))),
+                    )
+                    .on_hover_text("La transcripción estaba bien")
+                    .clicked()
+                {
+                    let text = self.last_stt.clone().unwrap_or_default();
+                    self.save_feedback(true, &text);
+                }
+                if ui
+                    .add_enabled(
+                        !self.correction_draft.trim().is_empty(),
+                        egui::Button::new(RichText::new("Corregir ✗").color(Color32::from_rgb(160, 50, 40))),
+                    )
+                    .on_hover_text("Guardar tu corrección para mejorar Whisper")
+                    .clicked()
+                {
+                    let draft = self.correction_draft.clone();
+                    self.save_feedback(false, &draft);
+                }
+            });
+            if !self.feedback_note.is_empty() {
+                ui.label(
+                    RichText::new(&self.feedback_note)
+                        .size(11.0)
+                        .color(Color32::from_gray(110)),
+                );
+            }
+
+            ui.add_space(8.0);
             ui.collapsing("Live feed", |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
                     .stick_to_bottom(true)
+                    .id_salt("live_feed_scroll")
                     .show(ui, |ui| {
                         for line in &self.last_lines {
                             ui.monospace(line);
                         }
                     });
             });
+            ui.add_space(16.0);
+                }); // main ScrollArea
         });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_background_trainer();
         self.stop_engine();
     }
 }
@@ -824,8 +1583,8 @@ pub fn run_gui(config_path: PathBuf) -> anyhow::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([420.0, 640.0])
-            .with_min_inner_size([360.0, 520.0])
+            .with_inner_size([440.0, 720.0])
+            .with_min_inner_size([360.0, 480.0])
             .with_title("VoxBridge"),
         ..Default::default()
     };

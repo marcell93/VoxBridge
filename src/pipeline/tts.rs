@@ -162,7 +162,8 @@ impl HttpTts {
             .context("tts_endpoint is required for http TTS")?;
         Ok(Self {
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
+                // XTTS clone on CPU can exceed 30s on the first utterances.
+                .timeout(std::time::Duration::from_secs(120))
                 .build()
                 .context("build TTS HTTP client")?,
             endpoint,
@@ -173,10 +174,25 @@ impl HttpTts {
 #[async_trait]
 impl TextToSpeech for HttpTts {
     async fn synthesize(&self, text: &str, language: &str) -> Result<SynthesizedAudio> {
+        // If calibration built a speaker reference, pass it so a clone TTS can use it.
+        let speaker = std::path::Path::new("voxbridge-voice-ref.wav");
+        let mut body = serde_json::json!({ "text": text, "language": language });
+        if speaker.is_file() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "speaker_wav".into(),
+                    serde_json::Value::String(
+                        std::fs::canonicalize(speaker)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| speaker.display().to_string()),
+                    ),
+                );
+            }
+        }
         let resp = self
             .client
             .post(&self.endpoint)
-            .json(&serde_json::json!({ "text": text, "language": language }))
+            .json(&body)
             .send()
             .await
             .context("TTS HTTP request failed")?

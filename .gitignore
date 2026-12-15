@@ -36,3 +36,11 @@ logs/
 voxbridge-notes.md
 voxbridge-subtitles.jsonl
 voxbridge-subtitles.srt
+voxbridge-corrections.jsonl
+voxbridge-trace.jsonl
+voxbridge-clips/
+voxbridge-voice-profile.json
+voxbridge-voice-pack.json
+voxbridge-trainer-state.json
+voxbridge-voice-ref.wav
+voxbridge-voice-ref.json

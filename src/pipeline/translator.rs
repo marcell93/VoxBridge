@@ -41,9 +41,11 @@ impl HttpTranslator {
             .translator_model
             .clone()
             .unwrap_or_else(|| "translategemma:4b".into());
+        // Ollama chat OR generate. OpenAI `/v1/chat/completions` (Opus-MT) is NOT ollama.
         let ollama_style = providers.translator == "ollama"
             || endpoint.contains(":11434")
-            || endpoint.contains("/api/chat");
+            || endpoint.ends_with("/api/chat")
+            || endpoint.ends_with("/api/generate");
         Ok(Self {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(90))
@@ -103,6 +105,11 @@ struct OllamaMessage {
 }
 
 #[derive(Debug, Deserialize)]
+struct OllamaGenerateResponse {
+    response: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct OpenAiChatResponse {
     choices: Vec<OpenAiChoice>,
 }
@@ -123,8 +130,45 @@ impl Translator for HttpTranslator {
         let system = translation_system_prompt(&self.model, source, target);
 
         if self.ollama_style {
-            // Live-call tuning: tiny context, hard cap on tokens, keep model hot,
-            // and disable Qwen3 "thinking" (it was adding ~10–18s per utterance).
+            // Prefer /api/generate (faster than /api/chat for short MT).
+            let use_generate = self.endpoint.contains("/api/generate")
+                || !self.endpoint.contains("/api/chat");
+            let num_predict = ((text.split_whitespace().count() * 3).max(16) as u32).min(64);
+            if use_generate {
+                let prompt = format!(
+                    "{system}\n\n{text}\n"
+                );
+                let endpoint = if self.endpoint.contains("/api/generate") {
+                    self.endpoint.clone()
+                } else {
+                    self.endpoint.replace("/api/chat", "/api/generate")
+                };
+                let body = json!({
+                    "model": self.model,
+                    "stream": false,
+                    "keep_alive": "30m",
+                    "think": false,
+                    "prompt": prompt,
+                    "options": {
+                        "temperature": 0.0,
+                        "num_ctx": 128,
+                        "num_predict": num_predict,
+                    }
+                });
+                let resp = self
+                    .client
+                    .post(&endpoint)
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("translator Ollama generate failed")?
+                    .error_for_status()
+                    .context("translator Ollama generate non-success")?;
+                let parsed: OllamaGenerateResponse =
+                    resp.json().await.context("decode Ollama generate")?;
+                return Ok(strip_thinking_noise(&parsed.response));
+            }
+
             let user_text = if self.model.contains("qwen3") {
                 format!("/no_think\n{text}")
             } else {
@@ -137,8 +181,8 @@ impl Translator for HttpTranslator {
                 "think": false,
                 "options": {
                     "temperature": 0.0,
-                    "num_ctx": 256,
-                    "num_predict": 80,
+                    "num_ctx": 128,
+                    "num_predict": num_predict,
                 },
                 "messages": [
                     {"role": "system", "content": system},
