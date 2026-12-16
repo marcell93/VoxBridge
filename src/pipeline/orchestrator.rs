@@ -91,8 +91,8 @@ pub struct PipelineOrchestrator {
     was_active: bool,
     utterance_started: Option<Instant>,
     partial_transcripts: bool,
-    partial_interval: Duration,
-    last_partial_at: Option<Instant>,
+    partial_interval_samples: u64,
+    samples_since_partial: u64,
     last_partial_text: String,
     echo_gate: EchoGate,
     controls: FeatureControls,
@@ -150,10 +150,10 @@ impl PipelineOrchestrator {
             was_active: false,
             utterance_started: None,
             partial_transcripts: config.pipeline.partial_transcripts,
-            partial_interval: Duration::from_millis(u64::from(
-                config.pipeline.partial_interval_ms.max(1),
-            )),
-            last_partial_at: None,
+            partial_interval_samples: u64::from(config.pipeline.partial_interval_ms.max(1))
+                * u64::from(PIPELINE_SAMPLE_RATE)
+                / 1000,
+            samples_since_partial: 0,
             last_partial_text: String::new(),
             echo_gate,
             controls,
@@ -236,6 +236,8 @@ impl PipelineOrchestrator {
             match decision {
                 VadDecision::Speech => {
                     if !self.was_active {
+                        self.samples_since_partial = 0;
+                        self.last_partial_text.clear();
                         let head = self.preroll.take();
                         self.utterance.extend_from_slice(&head);
                         self.utterance_started = Some(Instant::now());
@@ -259,12 +261,15 @@ impl PipelineOrchestrator {
                     }
                     self.utterance.extend_from_slice(&frame);
                     self.was_active = true;
-                    self.maybe_emit_partial(events).await?;
+                    self.samples_since_partial += frame.len() as u64;
 
                     if self.utterance.len() >= self.max_utterance_samples {
                         if let Some(pcm) = self.flush_utterance(events).await? {
                             finished_pcm = Some(pcm);
                         }
+                    } else if let Err(err) = self.maybe_emit_partial(events).await {
+                        // A failed preview must not drop the remaining frames of this chunk.
+                        tracing::warn!(error = %err, "partial STT failed");
                     }
                 }
                 VadDecision::Silence => {
@@ -273,12 +278,14 @@ impl PipelineOrchestrator {
                             .utterance_started
                             .map(|t| t.elapsed().as_millis())
                             .unwrap_or(0);
-                        // Ignore twitchy VAD (spoke_ms≈0) and require a real pause after speech.
-                        const MIN_SPEECH_MS: u128 = 550;
-                        if spoke_ms < MIN_SPEECH_MS {
-                            self.vad.bump_hangover();
+                        // The VAD has already waited for hangover_ms. Wall time can
+                        // include slow inference or approach zero for queued audio.
+                        // Pad a short reply only up to the configured audio minimum.
+                        if self.utterance.len() < self.min_utterance_samples {
                             self.utterance.extend_from_slice(&frame);
-                            continue;
+                            if self.utterance.len() < self.min_utterance_samples {
+                                continue;
+                            }
                         }
                         let audio_ms = ((self.utterance.len() as f32 / 16.0).round() as u32).max(1);
                         let rms = frame_rms(&self.utterance);
@@ -341,15 +348,12 @@ impl PipelineOrchestrator {
         if self.utterance.len() < self.min_utterance_samples {
             return Ok(());
         }
-        let due = self
-            .last_partial_at
-            .map(|t| t.elapsed() >= self.partial_interval)
-            .unwrap_or(true);
-        if !due {
+        // Wait for new audio even if the previous request took longer than
+        // the interval. Preroll does not count towards the first preview.
+        if self.samples_since_partial < self.partial_interval_samples {
             return Ok(());
         }
-
-        self.last_partial_at = Some(Instant::now());
+        self.samples_since_partial = 0;
         let transcript = self
             .stt
             .transcribe(&self.utterance, &self.source_lang)
@@ -385,7 +389,7 @@ impl PipelineOrchestrator {
         self.vad.reset();
         self.was_active = false;
         self.preroll.clear();
-        self.last_partial_at = None;
+        self.samples_since_partial = 0;
         self.last_partial_text.clear();
         self.set_speaking(false);
 
@@ -644,8 +648,8 @@ fn looks_like_stt_hallucination(text: &str) -> bool {
             | "um"
             | "graco"
             | "un otro"
-            | "no puse nada"
-    ) || n.chars().count() <= 1
+    ) || n.is_empty()
+        || (n.chars().count() == 1 && !n.chars().all(|c| c.is_numeric()))
     {
         return true;
     }
@@ -797,6 +801,90 @@ mod tests {
         assert!(looks_like_stt_hallucination("ay ay ay ay ay ay ay"));
         assert!(!looks_like_stt_hallucination("falta velocidad"));
         assert!(!looks_like_stt_hallucination("hola"));
+        assert!(!looks_like_stt_hallucination("No puse nada."));
+        assert!(!looks_like_stt_hallucination("5"));
+        assert!(looks_like_stt_hallucination("!"));
+    }
+
+    #[tokio::test]
+    async fn queued_audio_closes_on_a_real_pause_without_waiting_for_the_clock() {
+        let mut config = Config::default();
+        config.vad.frame_ms = 20;
+        config.vad.hangover_ms = 100;
+        config.pipeline.min_utterance_ms = 200;
+        config.pipeline.partial_interval_ms = 400;
+        config.pipeline.partial_transcripts = true;
+        let controls = FeatureControls::from_defaults();
+        controls.set_master(true);
+        controls.set_audio_translation(false);
+        let mut orch = PipelineOrchestrator::new(
+            PipelineDirection::Outbound,
+            &config,
+            EchoGate::disabled(),
+            controls,
+        )
+        .expect("orch");
+        let (tx, mut rx) = broadcast::channel(64);
+        // Two short turns in a single backlog. The second includes preroll.
+        let mut samples = Vec::new();
+        for _ in 0..2 {
+            samples.extend(vec![0.2; 3200]);
+            samples.extend(vec![0.0; 4800]);
+        }
+        let chunk = CapturedChunk {
+            samples,
+            sample_rate: PIPELINE_SAMPLE_RATE,
+            sequence: 1,
+        };
+        orch.push_chunk(chunk, &tx).await.expect("queued turns");
+        let mut finals = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                PipelineEvent::Transcript { .. } => finals += 1,
+                PipelineEvent::PartialTranscript { .. } => panic!("early preview"),
+                _ => {}
+            }
+        }
+        assert_eq!(finals, 2);
+        assert!(!orch.was_active);
+    }
+
+    #[tokio::test]
+    async fn forced_final_does_not_repeat_a_preview_at_the_same_boundary() {
+        let mut config = Config::default();
+        config.vad.frame_ms = 20;
+        config.pipeline.min_utterance_ms = 100;
+        config.pipeline.max_utterance_ms = 800;
+        config.pipeline.partial_interval_ms = 400;
+        config.pipeline.partial_transcripts = true;
+        let controls = FeatureControls::from_defaults();
+        controls.set_master(true);
+        controls.set_audio_translation(false);
+        let mut orch = PipelineOrchestrator::new(
+            PipelineDirection::Outbound,
+            &config,
+            EchoGate::disabled(),
+            controls,
+        )
+        .expect("orch");
+        let (tx, mut rx) = broadcast::channel(64);
+        let chunk = CapturedChunk {
+            samples: vec![0.2; 12_800],
+            sample_rate: PIPELINE_SAMPLE_RATE,
+            sequence: 1,
+        };
+        orch.push_chunk(chunk, &tx).await.expect("forced final");
+        let mut transcripts = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                PipelineEvent::PartialTranscript { text, .. }
+                | PipelineEvent::Transcript { text, .. } => transcripts.push(text),
+                _ => {}
+            }
+        }
+        assert_eq!(transcripts.len(), 2);
+        assert!(transcripts[0].contains("400ms"));
+        assert!(transcripts[1].contains("800ms"));
     }
 
     #[tokio::test]

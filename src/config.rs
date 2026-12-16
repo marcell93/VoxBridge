@@ -464,6 +464,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_cpu_profile_uses_final_only_local_services() {
+        let cfg = Config::parse_toml(include_str!("../configs/local-cpu.toml")).unwrap();
+        assert_eq!(cfg.providers.stt, "http");
+        assert_eq!(cfg.providers.translator, "http");
+        assert_eq!(cfg.providers.tts, "http");
+        assert!(!cfg.pipeline.partial_transcripts);
+        assert!(cfg.features.subtitles);
+        assert!(!cfg.audio.mic_passthrough);
+    }
+
+    #[test]
     fn parse_default_example_toml() {
         let toml = Config::default()
             .to_toml_string()

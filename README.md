@@ -19,6 +19,10 @@ License: **MIT OR Apache-2.0**
 - Optional local Whisper behind `--features whisper-local`
 - Cross-platform: Linux (PipeWire/ALSA), macOS (CoreAudio + BlackHole), Windows (WASAPI + VB-Cable)
 
+For Spanish-to-English calls on a CPU, see the [local CPU profile](docs/LOCAL_CPU.md).
+It uses the existing Whisper, OPUS-MT and Piper servers and emits final subtitles
+without repeatedly decoding the same audio.
+
 ## Install (Windows / macOS / Linux)
 
 ```bash

@@ -3,9 +3,8 @@
 
 POST /v1/audio/transcriptions  (multipart form: file=..., optional language=)
 
-Short utterances (<~2s) often get poisoned by previous-transcript context
-(e.g. "no funciona" → "No puse nada", "uno dos tres" → "Un otro"). For those
-we decode without rolling context and with a slightly larger beam.
+Personal substitutions are opt-in. A similar calibration sentence can differ by
+a single negation, date or amount. See docs/LOCAL_CPU.md for comparison modes.
 """
 
 from __future__ import annotations
@@ -26,21 +25,27 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 import uvicorn
 
-# `base` was too weak for this mic/accent and kept echoing prior garbage via context.
-# `small` is the practical CPU upgrade; set VOXBRIDGE_WHISPER_MODEL=distil-large-v3 for more accuracy.
+# Use multilingual checkpoints for Spanish input.
 MODEL_SIZE = os.environ.get("VOXBRIDGE_WHISPER_MODEL", "small")
 DEVICE = os.environ.get("VOXBRIDGE_WHISPER_DEVICE", "cpu")
 COMPUTE = os.environ.get("VOXBRIDGE_WHISPER_COMPUTE", "int8")
+CPU_THREADS = int(os.environ.get("VOXBRIDGE_WHISPER_THREADS", "3"))
 # Beam 1 for short clips (latency); slightly higher for longer phrases.
 BEAM_SIZE = int(os.environ.get("VOXBRIDGE_WHISPER_BEAM", "2"))
 BEAM_SHORT = int(os.environ.get("VOXBRIDGE_WHISPER_BEAM_SHORT", "1"))
 
-# Short vocab only — never dump full prior transcripts (they get echoed).
+# Offer vocabulary to the decoder without substituting entire sentences afterwards.
 INITIAL_PROMPT_ES = os.environ.get(
     "VOXBRIDGE_WHISPER_PROMPT_ES",
     "Español rioplatense. deploy, pull request, Slack, producción, "
     "funcionar, más rápido, velocidad, reunión, código, servicio.",
-)
+).strip()
+
+
+def lexicon_mode() -> str:
+    mode = os.environ.get("VOXBRIDGE_STT_LEXICON", "hints").strip().lower()
+    return mode if mode in {"hints", "exact", "legacy"} else "off"
+
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORRECTIONS_PATH = os.environ.get(
@@ -54,8 +59,8 @@ SAVE_CLIPS = os.environ.get("VOXBRIDGE_SAVE_CLIPS", "1") != "0"
 # Default 0: prior transcripts poisoned live Spanish ("voy un, velocidad" stuck forever).
 CONTEXT_MAX = int(os.environ.get("VOXBRIDGE_WHISPER_CONTEXT", "0"))
 CONTEXT_MIN_AUDIO_MS = int(os.environ.get("VOXBRIDGE_WHISPER_CONTEXT_MIN_MS", "4000"))
-_recent_transcripts: deque[str] = deque(maxlen=max(1, CONTEXT_MAX or 1))
-_corrections_mtime: float = 0.0
+_recent_transcripts: dict[str, deque[str]] = {}
+_corrections_mtime: Optional[float] = None
 _pack_mtime: float = 0.0
 _user_phrases: list[str] = []
 # heard_norm → preferred correct text (from GUI thumbs-down / edits)
@@ -98,8 +103,9 @@ def reload_user_corrections(force: bool = False) -> None:
             return
         if is_repetition_loop(c):
             return
-        hn = normalize_text(h)
-        cn = normalize_text(c)
+        # Keep digits, punctuation and diacritics distinct for exact matches.
+        hn = h.casefold()
+        cn = c.casefold()
         if not hn or hn == cn:
             return
         key = f"{hn}=>{cn}"
@@ -124,12 +130,8 @@ def reload_user_corrections(force: bool = False) -> None:
         not force
         and corr_mtime == _corrections_mtime
         and pack_mtime == _pack_mtime
-        and _user_phrases
     ):
         return
-
-    _corrections_mtime = corr_mtime
-    _pack_mtime = pack_mtime
 
     try:
         with open(CORRECTIONS_PATH, "r", encoding="utf-8") as f:
@@ -154,7 +156,7 @@ def reload_user_corrections(force: bool = False) -> None:
         for p in pack.get("phrases") or []:
             add(p)
         # Do not add the giant prompt_es blob as a single "phrase" — it poisons snap.
-    except OSError:
+    except (OSError, json.JSONDecodeError):
         pass
 
     # Labeled clips (gold text from calibration) reinforce the phrase list.
@@ -177,6 +179,8 @@ def reload_user_corrections(force: bool = False) -> None:
     except OSError:
         pass
 
+    _corrections_mtime = corr_mtime
+    _pack_mtime = pack_mtime
     _user_phrases = phrases[-60:]
     _correction_pairs = pairs[-120:]
     _phrase_norms = [(normalize_text(p), p) for p in _user_phrases if normalize_text(p)]
@@ -203,7 +207,6 @@ HALLUCINATION_EXACT = {
     "uh",
     "um",
     "un otro",
-    "no puse nada",
 }
 
 NO_SPEECH_PROB_MAX = float(os.environ.get("VOXBRIDGE_WHISPER_NO_SPEECH_MAX", "0.72"))
@@ -225,7 +228,9 @@ def get_model():
         from faster_whisper import WhisperModel
 
         print(f"Loading faster-whisper model={MODEL_SIZE} device={DEVICE} compute={COMPUTE}")
-        _model = WhisperModel(MODEL_SIZE, device=DEVICE, compute_type=COMPUTE)
+        _model = WhisperModel(
+            MODEL_SIZE, device=DEVICE, compute_type=COMPUTE, cpu_threads=CPU_THREADS
+        )
     return _model
 
 
@@ -295,7 +300,7 @@ def is_hallucination(text: str, audio_ms: int = 0) -> bool:
     if n in HALLUCINATION_EXACT:
         return True
     # Single letter only (keep "ah", "no", "si", "ok", greetings).
-    if len(n) <= 1:
+    if len(n) == 1 and not n.isdecimal():
         return True
     if is_repetition_loop(text, audio_ms):
         return True
@@ -311,14 +316,17 @@ def _token_jaccard(a: str, b: str) -> float:
 
 
 def apply_personal_lexicon(text: str) -> tuple[str, Optional[str]]:
-    """Map Whisper output onto calibration corrections / phrases.
-
-    initial_prompt alone barely moves the needle; this post-pass is what makes
-    calibration useful for live calls (heard→correct + nearest-phrase snap).
-    """
+    """Exact corrections must be explicit and unambiguous. Fuzzy is opt-in."""
     raw = (text or "").strip()
-    if not raw:
+    mode = lexicon_mode()
+    if not raw or mode not in {"exact", "legacy"}:
         return raw, None
+    if mode == "exact":
+        matches = {correct for heard, correct in _correction_pairs if raw.casefold() == heard}
+        if len(matches) == 1:
+            return matches.pop(), "pair_exact"
+        return raw, None
+
     n = normalize_text(raw)
     if not n:
         return raw, None
@@ -327,7 +335,8 @@ def apply_personal_lexicon(text: str) -> tuple[str, Optional[str]]:
     # Only remap when the transcript looks like the *mistake*, not the gold text.
     best_pair: Optional[str] = None
     best_pair_r = 0.0
-    for hn, correct in _correction_pairs:
+    for heard, correct in _correction_pairs:
+        hn = normalize_text(heard)
         if n == hn:
             return correct, "pair_exact"
         cn = normalize_text(correct)
@@ -438,7 +447,10 @@ def health():
     return {
         "ok": True,
         "model": MODEL_SIZE,
-        "context_size": len(_recent_transcripts),
+        "context_size": sum(map(len, _recent_transcripts.values())),
+        "lexicon_mode": lexicon_mode(),
+        "cpu_threads": CPU_THREADS,
+        "save_clips": SAVE_CLIPS,
         "clips_saved": n_clips,
         "clips_dir": CLIPS_DIR,
     }
@@ -481,7 +493,8 @@ def reload_personal_pack():
         "pairs": len(_correction_pairs),
         "hotwords": len(_hotwords.split(", ")) if _hotwords else 0,
         "model": MODEL_SIZE,
-        "note": "lexicon+prompt reloaded; model weights unchanged",
+        "lexicon_mode": lexicon_mode(),
+        "note": "vocabulary reloaded, model weights unchanged",
     }
 
 
@@ -532,33 +545,26 @@ async def transcriptions(
         x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
         audio = np.interp(x_new, x_old, audio).astype(np.float32)
 
-    lang = (language or "").strip().lower() or None
+    lang = (language or "").strip().lower().replace("_", "-").split("-")[0] or None
+    lang = {"spanish": "es", "english": "en"}.get(lang, lang)
     short = audio_ms < CONTEXT_MIN_AUDIO_MS
     beam = BEAM_SHORT if short else BEAM_SIZE
     # Short quiet clips need a looser floor or we return empty constantly.
     lp_floor = AVG_LOGPROB_MIN - (0.25 if short else 0.0)
 
-    reload_user_corrections()
+    mode = lexicon_mode() if lang == "es" else "off"
+    if mode != "off":
+        reload_user_corrections()
 
-    # Vocab bias only — full calibration sentences go through post-lexicon, not prompt
-    # (dumping sentences into initial_prompt makes Whisper echo them).
-    prompt_parts: list[str] = []
-    if lang in (None, "es", "spanish"):
-        prompt_parts.append(INITIAL_PROMPT_ES)
-    # Hotwords go to the dedicated API arg only — stuffing them into the prompt
-    # made Whisper echo random vocabulary as the transcript.
-    used_ctx = 0
-    if CONTEXT_MAX > 0 and (not short) and _recent_transcripts:
-        # Only reuse prior text that does not look like a stuck fragment.
-        safe = [
-            t
-            for t in _recent_transcripts
-            if t and len(t.split()) >= 3 and not is_repetition_loop(t)
-        ]
-        if safe:
-            prompt_parts.append(" ".join(list(safe)[-CONTEXT_MAX:]))
-            used_ctx = len(safe[-CONTEXT_MAX:])
-    initial_prompt = " ".join(prompt_parts) if prompt_parts else None
+    # Don't move content between the two directions of a call.
+    history = None
+    if CONTEXT_MAX > 0 and lang and len(lang) in (2, 3) and lang.isalpha():
+        history = _recent_transcripts.setdefault(lang, deque(maxlen=CONTEXT_MAX))
+    prompt_parts = [INITIAL_PROMPT_ES] if mode != "off" and INITIAL_PROMPT_ES else []
+    safe = [t for t in (history or ()) if len(t.split()) >= 3] if not short else []
+    used_ctx = len(safe)
+    prompt_parts.extend(safe)
+    initial_prompt = " ".join(prompt_parts) or None
 
     whisper = get_model()
     tx_kwargs = dict(
@@ -575,11 +581,13 @@ async def transcriptions(
         compression_ratio_threshold=2.4,
         log_prob_threshold=lp_floor,
     )
-    if _hotwords:
+    if mode in {"hints", "legacy"} and _hotwords:
         tx_kwargs["hotwords"] = _hotwords
     try:
         segments, info = whisper.transcribe(audio, **tx_kwargs)
-    except TypeError:
+    except TypeError as exc:
+        if "hotwords" not in tx_kwargs or "hotwords" not in str(exc):
+            raise
         # Older faster-whisper without hotwords=
         tx_kwargs.pop("hotwords", None)
         segments, info = whisper.transcribe(audio, **tx_kwargs)
@@ -587,17 +595,12 @@ async def transcriptions(
     kept = []
     max_no_speech = 0.0
     min_logprob: Optional[float] = None
-    best_fallback = ""
-    best_fallback_lp = -999.0
     for seg in segments:
         no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
         avg_lp = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
         max_no_speech = max(max_no_speech, no_speech)
         min_logprob = avg_lp if min_logprob is None else min(min_logprob, avg_lp)
         piece = (seg.text or "").strip()
-        if piece and avg_lp > best_fallback_lp and no_speech <= 0.85:
-            best_fallback = piece
-            best_fallback_lp = avg_lp
         if no_speech > NO_SPEECH_PROB_MAX:
             continue
         if avg_lp < lp_floor:
@@ -607,37 +610,21 @@ async def transcriptions(
     logprob_val = 0.0 if min_logprob is None else min_logprob
 
     raw_text = " ".join(kept).strip()
-    # If strict filters wiped everything but Whisper did propose text, keep best.
-    if not raw_text and best_fallback and best_fallback_lp >= (lp_floor - 0.35):
-        raw_text = best_fallback
-        logprob_val = best_fallback_lp
+    # Never resurrect a segment that failed either confidence gate.
     text = raw_text
-    lexicon_hit: Optional[str] = None
+    lexicon_hit = None
     rejected = None
-    loop_reason = is_repetition_loop(text, audio_ms) if text else None
-    if text and loop_reason:
-        # Try lexicon remap first (user may have labeled loop → real phrase).
-        remapped, lexicon_hit = apply_personal_lexicon(text)
-        if lexicon_hit and remapped and not is_repetition_loop(remapped, audio_ms):
-            text = remapped
+    if text and is_hallucination(text, audio_ms):
+        rejected, text = text, ""
+    elif text and mode in {"exact", "legacy"}:
+        text, lexicon_hit = apply_personal_lexicon(raw_text)
+        if is_hallucination(text, audio_ms):
+            rejected, text, lexicon_hit = text, "", None
+    if history is not None:
+        if text:
+            history.append(text)
         else:
-            rejected = f"loop:{loop_reason}:{text[:80]}"
-            text = ""
-            lexicon_hit = None
-            _recent_transcripts.clear()
-    elif text and is_hallucination(text, audio_ms):
-        rejected = text
-        text = ""
-        _recent_transcripts.clear()
-    elif text:
-        text, lexicon_hit = apply_personal_lexicon(text)
-        if text and is_repetition_loop(text, audio_ms):
-            rejected = f"loop_after_lexicon:{text[:80]}"
-            text = ""
-            lexicon_hit = None
-            _recent_transcripts.clear()
-        else:
-            _recent_transcripts.append(text)
+            history.clear()
 
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
     detected = getattr(info, "language", lang)
