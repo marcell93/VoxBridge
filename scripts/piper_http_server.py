@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Warm Piper TTS HTTP server for VoxBridge (keeps the voice loaded in memory).
 
-POST /v1/tts  JSON {"text":"...","language":"en"}  → raw PCM s16le mono @ voice sample rate
+POST /v1/tts  JSON {"text":"...","language":"en"}  → mono PCM16 WAV at the voice sample rate
 GET  /health
 """
 
@@ -10,7 +10,7 @@ from __future__ import annotations
 import io
 import os
 import wave
-from functools import lru_cache
+from threading import Lock
 
 from fastapi import FastAPI
 from fastapi.responses import Response
@@ -23,24 +23,28 @@ MODEL = os.environ.get(
 )
 
 app = FastAPI(title="VoxBridge Piper TTS")
+_load_lock = Lock()
 _voice = None
 _sample_rate = 22050
 
 
 def get_voice():
     global _voice, _sample_rate
-    if _voice is None:
-        from piper import PiperVoice
+    with _load_lock:
+        if _voice is None:
+            import onnxruntime as ort
 
-        print(f"Loading Piper voice: {MODEL}")
-        _voice = PiperVoice.load(MODEL)
-        _sample_rate = int(getattr(_voice, "config", None) and getattr(_voice.config, "sample_rate", 22050) or 22050)
-        # piper-tts API variants
-        try:
-            _sample_rate = int(_voice.config.sample_rate)
-        except Exception:
-            pass
-        print(f"Piper ready @ {_sample_rate} Hz")
+            ort.disable_telemetry_events()
+            try:
+                from piper_tts import PiperVoice
+            except ImportError:
+                from piper import PiperVoice
+
+            print(f"Loading Piper voice: {MODEL}")
+            voice = PiperVoice.load(MODEL)
+            _sample_rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))
+            _voice = voice
+            print(f"Piper ready @ {_sample_rate} Hz")
     return _voice
 
 
@@ -89,7 +93,6 @@ def tts(req: TtsRequest):
             voice.synthesize_wav(text, wf)
 
     raw = buf.getvalue()
-    # Strip WAV header → raw PCM for VoxBridge HttpTts (also accepts RIFF)
     return Response(content=raw, media_type="audio/wav")
 
 

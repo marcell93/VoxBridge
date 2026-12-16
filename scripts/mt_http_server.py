@@ -5,7 +5,7 @@ OpenAI-compatible chat endpoint so VoxBridge `translator = "http"` works:
   POST /v1/chat/completions
 
 Uses MarianMTModel directly (transformers v5 removed pipeline('translation')).
-Typical CPU latency after warm-up: ~50–200 ms.
+Set VOXBRIDGE_MT_PRELOAD=es-en for outbound-only CPU sessions.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from threading import Lock
 from typing import Optional
 
 import torch
@@ -22,21 +23,28 @@ from pydantic import BaseModel, Field
 from transformers import MarianMTModel, MarianTokenizer
 import uvicorn
 
+if "VOXBRIDGE_MT_THREADS" in os.environ:
+    torch.set_num_threads(int(os.environ["VOXBRIDGE_MT_THREADS"]))
+
+_load_lock = Lock()
 app = FastAPI(title="VoxBridge Opus-MT")
 _models: dict[tuple[str, str], tuple[MarianTokenizer, MarianMTModel]] = {}
 
 
 def get_pair(source: str, target: str) -> tuple[MarianTokenizer, MarianMTModel]:
     key = (source, target)
-    if key not in _models:
-        name = f"Helsinki-NLP/opus-mt-{source}-{target}"
-        print(f"Loading MT model {name} …")
-        t0 = time.perf_counter()
-        tok = MarianTokenizer.from_pretrained(name)
-        model = MarianMTModel.from_pretrained(name)
-        model.eval()
-        _models[key] = (tok, model)
-        print(f"Loaded {name} in {int((time.perf_counter() - t0) * 1000)} ms")
+    if key in _models:
+        return _models[key]
+    with _load_lock:
+        if key not in _models:
+            name = f"Helsinki-NLP/opus-mt-{source}-{target}"
+            print(f"Loading MT model {name} …")
+            t0 = time.perf_counter()
+            tok = MarianTokenizer.from_pretrained(name)
+            model = MarianMTModel.from_pretrained(name)
+            model.eval()
+            _models[key] = (tok, model)
+            print(f"Loaded {name} in {int((time.perf_counter() - t0) * 1000)} ms")
     return _models[key]
 
 
@@ -61,8 +69,7 @@ def translate_text(text: str, source: str, target: str) -> str:
     text = apply_glossary(text, source, target)
     tok, model = get_pair(source, target)
     batch = tok([text], return_tensors="pt", truncation=True, max_length=256)
-    with torch.no_grad():
-        # beam=1: ~2× faster on CPU for short call utterances.
+    with torch.inference_mode():
         gen = model.generate(**batch, max_new_tokens=96, num_beams=1, do_sample=False)
     return tok.decode(gen[0], skip_special_tokens=True)
 
@@ -104,6 +111,7 @@ def health():
     return {
         "ok": True,
         "engine": "opus-mt",
+        "cpu_threads": torch.get_num_threads(),
         "loaded": [f"{a}->{b}" for a, b in _models.keys()],
     }
 
@@ -155,9 +163,17 @@ def chat_completions(req: ChatRequest):
     }
 
 
+def preload():
+    mode = os.environ.get("VOXBRIDGE_MT_PRELOAD", "both")
+    if mode not in {"both", "es-en", "en-es"}:
+        raise ValueError("VOXBRIDGE_MT_PRELOAD must be both, es-en or en-es")
+    for source, target in [("es", "en"), ("en", "es")]:
+        if mode in {"both", f"{source}-{target}"}:
+            get_pair(source, target)
+
+
 if __name__ == "__main__":
-    get_pair("es", "en")
-    get_pair("en", "es")
+    preload()
     host = os.environ.get("VOXBRIDGE_MT_HOST", "127.0.0.1")
     port = int(os.environ.get("VOXBRIDGE_MT_PORT", "8082"))
     uvicorn.run(app, host=host, port=port, log_level="info")

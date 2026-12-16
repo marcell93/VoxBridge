@@ -80,6 +80,11 @@ only when you intend to label recordings.
 
 ## Check accuracy and delay
 
+Follow the [performance guide](PERFORMANCE.md) to record a private test set
+once, compare median and p95 latency and catch recognition regressions.
+Set `VOXBRIDGE_MT_PRELOAD=es-en` before starting OPUS-MT to load only the
+outbound model at startup. Reverse translation still loads on demand.
+
 Try “El servidor no funciona”, “La reunión es el jueves” and “Tenemos cincuenta
 usuarios”. Compare the original words, the console STT line and the translated
 line separately. For repeatable comparisons, send the same saved WAV in each

@@ -188,7 +188,7 @@ pub fn stage_tts_sent(utt_id: u64, direction: &str, ms: u128, text: &str, pcm_sa
         utt_id,
         direction,
         "4_tts_sent",
-        Some("written to virtual mic"),
+        Some("TTS audio ready for playback"),
         Some(text),
         None,
         Some(ms),

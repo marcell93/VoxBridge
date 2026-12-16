@@ -142,20 +142,18 @@ pub fn build_stt(providers: &ProviderConfig) -> Result<Box<dyn SpeechToText>> {
 }
 
 fn pcm_f32_to_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
-    let mut pcm = Vec::with_capacity(samples.len() * 2);
-    for s in samples {
-        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        pcm.extend_from_slice(&v.to_le_bytes());
-    }
-
     let channels: u16 = 1;
     let bits_per_sample: u16 = 16;
     let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample) / 8;
     let block_align = channels * bits_per_sample / 8;
-    let data_len = pcm.len() as u32;
+    let data_len = u32::try_from(samples.len())
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .filter(|&n| n <= u32::MAX - 36)
+        .context("audio exceeds the WAV size limit")?;
     let riff_len = 36 + data_len;
 
-    let mut out = Vec::with_capacity(44 + pcm.len());
+    let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_len.to_le_bytes());
     out.extend_from_slice(b"WAVE");
@@ -169,7 +167,10 @@ fn pcm_f32_to_wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     out.extend_from_slice(&bits_per_sample.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&pcm);
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     Ok(out)
 }
 
@@ -183,6 +184,17 @@ mod tests {
         let pcm = vec![0.0f32; 1600];
         let t = stt.transcribe(&pcm, "en").await.expect("dummy");
         assert!(t.text.contains("dummy"));
+    }
+
+    #[test]
+    fn wav_samples_are_clipped_signed_little_endian() {
+        let wav = pcm_f32_to_wav(&[-2.0, -0.5, 0.0, 0.5, 2.0], 16_000).unwrap();
+        assert_eq!(&wav[40..44], &10u32.to_le_bytes());
+        let values: Vec<_> = wav[44..]
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        assert_eq!(values, [-32767, -16383, 0, 16383, 32767]);
     }
 
     #[test]
