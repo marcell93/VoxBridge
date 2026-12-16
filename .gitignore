@@ -57,3 +57,6 @@ voxbridge-voice-ref.json
 
 # Local device selection for CPU tests
 voxbridge-cpu.toml
+
+# Private evaluation recordings and benchmark reports
+/bench-local/

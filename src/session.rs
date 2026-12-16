@@ -1,5 +1,6 @@
 //! Bidirectional bridge session: wires audio devices to isolated pipelines.
 
+use crate::audio::bridge::CAPTURE_QUEUE_LEN;
 use crate::audio::mixer::spawn_ducking_mixer;
 use crate::audio::{AudioBridge, CapturedChunk};
 use crate::config::Config;
@@ -58,10 +59,7 @@ impl BridgeSession {
 
     /// Subscribe to live transcript / translation / latency events.
     pub fn subscribe(&self) -> broadcast::Receiver<PipelineEvent> {
-        self.events_tx
-            .as_ref()
-            .expect("events channel")
-            .subscribe()
+        self.events_tx.as_ref().expect("events channel").subscribe()
     }
 
     /// Start outbound and/or inbound pipelines according to `mode`.
@@ -84,7 +82,9 @@ impl BridgeSession {
             .unwrap_or_else(|| "voxbridge-trace.jsonl".into());
         match trace_log::init_trace(&trace_path) {
             Ok(path) => tracing::info!(path = %path.display(), "utterance trace enabled"),
-            Err(err) => tracing::warn!(error = %err, path = %trace_path, "failed to open trace log"),
+            Err(err) => {
+                tracing::warn!(error = %err, path = %trace_path, "failed to open trace log")
+            }
         }
 
         let jsonl = config.subtitle_log.as_ref().map(PathBuf::from);
@@ -108,7 +108,7 @@ impl BridgeSession {
         }
 
         if mode.outbound() {
-            let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(32);
+            let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(CAPTURE_QUEUE_LEN);
             let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>(8);
 
             let cap = AudioBridge::start_capture(
@@ -120,11 +120,12 @@ impl BridgeSession {
             .context("failed to start outbound capture (physical mic)")?;
             streams.push(cap);
 
-            let play = AudioBridge::start_playback(
+            let play = AudioBridge::playback(
                 config.audio.virtual_mic_output.as_deref(),
                 config.audio.ring_capacity,
                 pcm_rx,
                 Arc::clone(&running),
+                config.audio.mic_passthrough,
             )
             .context("failed to start outbound playback (virtual mic)")?;
             streams.push(play);
@@ -142,8 +143,8 @@ impl BridgeSession {
         }
 
         if mode.inbound() {
-            let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(32);
-            let (original_tx, original_rx) = mpsc::channel::<Vec<f32>>(32);
+            let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(CAPTURE_QUEUE_LEN);
+            let (original_tx, original_rx) = mpsc::channel::<Vec<f32>>(CAPTURE_QUEUE_LEN);
             let (tts_tx, tts_rx) = mpsc::channel::<Vec<f32>>(8);
             let (mixed_tx, mixed_rx) = mpsc::channel::<Vec<f32>>(16);
 
@@ -156,11 +157,12 @@ impl BridgeSession {
             .context("failed to start inbound capture (virtual cable)")?;
             streams.push(cap);
 
-            let play = AudioBridge::start_playback(
+            let play = AudioBridge::playback(
                 config.audio.output_device.as_deref(),
                 config.audio.ring_capacity,
                 mixed_rx,
                 Arc::clone(&running),
+                true,
             )
             .context("failed to start inbound playback (headphones)")?;
             streams.push(play);

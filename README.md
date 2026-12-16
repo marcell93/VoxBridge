@@ -23,6 +23,10 @@ For Spanish-to-English calls on a CPU, see the [local CPU profile](docs/LOCAL_CP
 It uses the existing Whisper, OPUS-MT and Piper servers and emits final subtitles
 without repeatedly decoding the same audio.
 
+[Measure latency and speech accuracy](docs/PERFORMANCE.md) on the same Spanish
+recordings across model changes, or run the hardware-free audio benchmark
+with `cargo run --locked --release --no-default-features --example bench_audio`.
+
 ## Install (Windows / macOS / Linux)
 
 ```bash
