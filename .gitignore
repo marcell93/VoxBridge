@@ -2,6 +2,10 @@
 /target/
 **/*.rs.bk
 
+# Local Python services
+__pycache__/
+.venv/
+
 # IDE / editor
 .idea/
 .vscode/
@@ -50,3 +54,6 @@ voxbridge-voice-pack.json
 voxbridge-trainer-state.json
 voxbridge-voice-ref.wav
 voxbridge-voice-ref.json
+
+# Local device selection for CPU tests
+voxbridge-cpu.toml
