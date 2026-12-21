@@ -1,0 +1,46 @@
+name: Build 1000 bilingual audio recordings (no paid APIs)
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  corpus:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'build-1000-corpus' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.sender.login == github.repository_owner) ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BENCH_DIR: ${{ github.workspace }}/bench-local/streaming-1000
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate and verify 1000 distinct recordings (no API secrets)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+          pip install "huggingface-hub==0.36.2" pyarrow httpx "websockets==16.0"
+          python scripts/ci_streaming_corpus.py --folder "$BENCH_DIR"
+          python scripts/ci_streaming_corpus.py --folder "$BENCH_DIR" --verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streaming-1000-corpus
+          path: |
+            ${{ env.BENCH_DIR }}/manifest.json
+            ${{ env.BENCH_DIR }}/audio/*.wav
+          retention-days: 7
