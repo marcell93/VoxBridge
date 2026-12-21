@@ -488,6 +488,20 @@ mod tests {
     }
 
     #[test]
+    fn validate_streaming_pair_and_capture_privacy_configuration() {
+        let config = Config::parse_toml(include_str!("../configs/streaming-cpu.toml")).unwrap();
+        let mut invalid = config.clone();
+        invalid.providers.translator = "http".into();
+        assert!(invalid.validate().is_err());
+        let mut invalid = config.clone();
+        invalid.audio.mic_passthrough = true;
+        assert!(invalid.validate().is_err());
+        let mut invalid = config;
+        invalid.languages.target = "fr".into();
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
     fn parse_default_example_toml() {
         let toml = Config::default()
             .to_toml_string()

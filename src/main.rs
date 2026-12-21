@@ -42,7 +42,7 @@ enum Commands {
         /// Output path for the example config.
         #[arg(long, default_value = "voxbridge.toml")]
         path: PathBuf,
-        /// Use the recommended Groq hybrid profile, fully local CPU, or dummy routing.
+        /// Choose Groq hybrid, experimental Soniox streaming, local CPU, or dummy routing.
         #[arg(long, value_enum, default_value_t = ConfigProfile::Hybrid)]
         profile: ConfigProfile,
     },
@@ -119,6 +119,7 @@ enum Commands {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ConfigProfile {
     Hybrid,
+    Streaming,
     Local,
     Dummy,
 }
@@ -241,6 +242,7 @@ fn print_device(d: &DeviceInfo) {
 fn cmd_init_config(path: PathBuf, profile: ConfigProfile) -> Result<()> {
     let contents = match profile {
         ConfigProfile::Hybrid => include_str!("../configs/hybrid-cpu.toml").to_owned(),
+        ConfigProfile::Streaming => include_str!("../configs/streaming-cpu.toml").to_owned(),
         ConfigProfile::Local => include_str!("../configs/local-cpu.toml").to_owned(),
         ConfigProfile::Dummy => Config::default().to_toml_string()?,
     };
@@ -263,6 +265,10 @@ fn cmd_init_config(path: PathBuf, profile: ConfigProfile) -> Result<()> {
         println!("Cloud speech is opt-in: set GROQ_API_KEY in the gateway terminal and start");
         println!("  python scripts/cloud_http_server.py --allow-cloud --stt groq");
         println!("Start local Piper too. See docs/CLOUD.md. Use --profile local to stay offline.");
+    } else if profile == ConfigProfile::Streaming {
+        println!("Experimental cloud streaming: set SONIOX_API_KEY in the gateway terminal and start");
+        println!("  python scripts/streaming_gateway.py --allow-cloud");
+        println!("Start Piper too; use --mode outbound-only unless TTS supports both languages. See docs/STREAMING.md.");
     } else if profile == ConfigProfile::Local {
         println!("Start local Whisper, OPUS-MT and Piper (docs/LOCAL_CPU.md).");
     }
@@ -307,6 +313,20 @@ mod init_config_tests {
         let old = std::fs::read(&path).unwrap();
         assert!(cmd_init_config(path.clone(), ConfigProfile::Local).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn streaming_is_explicit_and_keeps_secrets_out_of_config() {
+        let cli = Cli::try_parse_from(["voxbridge", "init-config", "--profile", "streaming"]).unwrap();
+        assert!(matches!(cli.command, Commands::InitConfig { profile: ConfigProfile::Streaming, .. }));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streaming.toml");
+        cmd_init_config(path.clone(), ConfigProfile::Streaming).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.providers.stt, "soniox");
+        assert_eq!(cfg.providers.translator, "streaming");
+        assert!(cfg.providers.stt_api_key.is_none());
+        assert!(!cfg.audio.mic_passthrough);
     }
 
     #[test]

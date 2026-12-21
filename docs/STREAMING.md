@@ -22,7 +22,9 @@ python -m pip install websockets==16.0
 # Set SONIOX_API_KEY securely in this terminal/environment before running:
 python scripts/streaming_gateway.py --allow-cloud
 # In a separate terminal with the Piper server running:
-cargo run --release -- run --mode outbound-only --config configs/streaming-cpu.toml
+cargo run -- init-config --profile streaming --path voxbridge-streaming.toml
+# Edit device names in voxbridge-streaming.toml before running:
+cargo run --release -- run --mode outbound-only --config voxbridge-streaming.toml
 ```
 
 Set the real microphone/virtual cable in the config. Wait for STREAM READY
