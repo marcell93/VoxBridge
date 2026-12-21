@@ -75,6 +75,7 @@ async def stream_clip(port, clip, client):
         start = time.monotonic()
         speech = asyncio.Queue(maxsize=16)
         transcript, translation, spoken = [], [], []
+        last_partial = ""
         first_text = first_audio = None
         forced_finish_ms = None
 
@@ -92,7 +93,7 @@ async def stream_clip(port, clip, client):
             await writer.drain()
 
         async def read():
-            nonlocal first_text
+            nonlocal first_text, last_partial
             while True:
                 raw = await reader.readline()
                 if not raw:
@@ -104,7 +105,9 @@ async def stream_clip(port, clip, client):
                 if kind == "finished":
                     await speech.put(None)
                     return
-                if kind == "transcript":
+                if kind == "partial":
+                    last_partial = event["text"]
+                elif kind == "transcript":
                     transcript.append(event["text"])
                 elif kind == "translation":
                     translation.append(event["text"])
@@ -130,22 +133,40 @@ async def stream_clip(port, clip, client):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        if first_audio is None or not transcript or not translation:
-            raise RuntimeError("missing final transcript, translation or TTS")
+        # A normally finished stream with missing text/audio is a measured
+        # failure, not a reason to discard the other samples. Provider errors
+        # still abort without retries.
+        missing = [name for name, value in (("transcript", transcript),
+                   ("translation", translation), ("tts", spoken)) if not value]
         return {
+            "missing": missing, "last_partial": last_partial,
             "text": " ".join(transcript), "translation": " ".join(translation),
             "spoken": " ".join(spoken), "connection_ms": connection_ms,
             "first_stable_text_ms": first_text, "first_audio_ms": first_audio,
-            "audio_after_clip_ms": first_audio - clip.duration_ms,
-            "audio_before_finish": first_audio < forced_finish_ms,
-            "audio_before_clip_end": first_audio < clip.duration_ms,
+            "audio_after_clip_ms": None if first_audio is None else first_audio - clip.duration_ms,
+            "audio_before_finish": first_audio is not None and first_audio < forced_finish_ms,
+            "audio_before_clip_end": first_audio is not None and first_audio < clip.duration_ms,
         }
     finally:
         writer.close()
         await writer.wait_closed()
 
 
-async def stream_run(clips, key):
+def checkpoint(path, rows):
+    if path is not None:
+        path.write_text(json.dumps({"partial": True, "rows": rows}, indent=2), encoding="utf-8")
+
+
+def report_row(provider, index, row):
+    # Fixed public synthetic phrases only; no provider credentials or user audio.
+    delay = row["audio_after_clip_ms"]
+    formatted = "unavailable" if delay is None else f"{delay:.0f} ms"
+    print(f"{provider} {index}: first audio vs clip end {formatted}; "
+          + json.dumps({k: row.get(k) for k in ("text", "translation", "spoken", "missing", "last_partial")},
+                       ensure_ascii=False), flush=True)
+
+
+async def stream_run(clips, key, path=None):
     async def handler(reader, writer):
         await handle_client(reader, writer, key)
     server = await asyncio.start_server(handler, "127.0.0.1", 0)
@@ -158,11 +179,12 @@ async def stream_run(clips, key):
             for i, clip in enumerate(clips):
                 result = await stream_clip(port, clip, client)
                 results.append(result)
-                print(f"Soniox {i + 1}: first audio vs clip end {result['audio_after_clip_ms']:.0f} ms", flush=True)
+                checkpoint(path, results)
+                report_row("Soniox", i + 1, result)
         return results
 
 
-def groq_run(clips, client):
+def groq_run(clips, client, path=None):
     costs = {"stt": 0., "mt": 0.}
     bench.replay(client, clips[0], True, cloud=True, cloud_mt=True, costs={"stt": 0., "mt": 0.})
     results = []
@@ -171,29 +193,42 @@ def groq_run(clips, client):
             time.sleep(PACE)
             text, translation, stages = bench.replay(client, clip, True, cloud=True, cloud_mt=True, costs=costs)
             # Same source clock: HTTP starts after full clip + configured VAD.
-            delay = 300 + stages["total"]
-            results.append({"text": text, "translation": translation, "spoken": translation,
-                            "first_audio_ms": clip.duration_ms + delay,
-                            "audio_after_clip_ms": delay,
-                            "audio_before_clip_end": False, "audio_before_finish": False,
-                            "first_stable_text_ms": clip.duration_ms + 300 + stages["stt"] + stages["mt"]})
-            print(f"Groq {i + 1}: first audio vs clip end {delay:.0f} ms", flush=True)
+            delay = 300 + stages["total"] if "total" in stages else None
+            stable = clip.duration_ms + 300 + stages["stt"] + stages["mt"] if "mt" in stages else None
+            row = {"text": text, "translation": translation, "spoken": translation,
+                   "missing": [name for name, value in (("transcript", text),
+                               ("translation", translation), ("tts", delay)) if not value],
+                   "first_audio_ms": None if delay is None else clip.duration_ms + delay,
+                   "audio_after_clip_ms": delay,
+                   "audio_before_clip_end": False, "audio_before_finish": False,
+                   "first_stable_text_ms": stable}
+            results.append(row)
+            checkpoint(path, results)
+            report_row("Groq", i + 1, row)
     return results, costs
 
 
 def summarize(clips, rows):
     references = [c.reference for c in clips] * REPEATS
+    if len(references) != len(rows):
+        raise ValueError("complete comparison requires a row for every clip")
+    def latency(field):
+        values = [r[field] for r in rows if r[field] is not None]
+        return bench.stats(values) if values else None
     errors = sum(bench.edits(ref, bench.words(row["text"])) for ref, row in zip(references, rows))
     return {
         "clips": len(rows),
         "wer_pct": round(100 * errors / sum(map(len, references)), 2),
         "critical_mismatches": sum(bench.critical(ref) != bench.critical(bench.words(row["text"])) for ref, row in zip(references, rows)),
-        "first_audio_ms": bench.stats([r["first_audio_ms"] for r in rows]),
-        "first_audio_after_clip_ms": bench.stats([r["audio_after_clip_ms"] for r in rows]),
-        "first_stable_text_ms": bench.stats([r["first_stable_text_ms"] for r in rows]),
+        "complete": sum(not r.get("missing") for r in rows),
+        "missing_audio": sum(r["first_audio_ms"] is None for r in rows),
+        "first_audio_ms": latency("first_audio_ms"),
+        "first_audio_after_clip_ms": latency("audio_after_clip_ms"),
+        "first_stable_text_ms": latency("first_stable_text_ms"),
         "audio_before_clip_end": sum(r["audio_before_clip_end"] for r in rows),
         "audio_before_finish": sum(r["audio_before_finish"] for r in rows),
-        "spoken_matches_translation": sum(bench.words(r["spoken"]) == bench.words(r["translation"]) for r in rows),
+        "spoken_matches_translation": sum(bool(r["spoken"] and r["translation"]) and
+                                          bench.words(r["spoken"]) == bench.words(r["translation"]) for r in rows),
     }
 
 
@@ -214,12 +249,12 @@ def run(folder):
     reports = {}
     with httpx.Client(timeout=60, trust_env=False) as client:
         with service(client, folder, "piper_http_server.py", 8081, env):
-            soniox_rows = asyncio.run(stream_run(clips, soniox))
+            soniox_rows = asyncio.run(stream_run(clips, soniox, folder / "soniox.json"))
             reports["soniox"] = summarize(clips, soniox_rows)
             reports["soniox"]["connection_ms"] = bench.stats([r["connection_ms"] for r in soniox_rows])
             (folder / "soniox.json").write_text(json.dumps({"summary": reports["soniox"], "rows": soniox_rows}, indent=2))
             with service(client, folder, "cloud_http_server.py", 8084, env | {"GROQ_API_KEY": groq}, "--allow-cloud", "--stt", "groq"):
-                groq_rows, costs = groq_run(clips, client)
+                groq_rows, costs = groq_run(clips, client, folder / "groq.json")
             reports["groq"] = summarize(clips, groq_rows)
             reports["groq"]["estimated_usd"] = sum(costs.values())
             (folder / "groq.json").write_text(json.dumps({"summary": reports["groq"], "rows": groq_rows}, indent=2))
@@ -231,15 +266,17 @@ def run(folder):
     result = {"corpus_sha256": digest, "all": reports, "short": short, "long": long}
     (folder / "comparison.json").write_text(json.dumps(result, indent=2))
     lines = ["# Streaming A/B (synthetic Spanish → English)", "",
-             "| Corpus / provider | First audio after clip p50 / p95 (ms) | Audio before clip end | WER | Critical STT | Spoken = final MT |",
-             "|---|---:|---:|---:|---:|---:|"]
+             "| Corpus / provider | First audio after clip p50 / p95 (ms) | Audio before clip end | Complete | WER | Critical STT | Spoken = final MT |",
+             "|---|---:|---:|---:|---:|---:|---:|"]
     for label, subset in (("12 short", short), ("2 long", long), ("all 14", reports)):
         for name, r in subset.items():
             timing = r["first_audio_after_clip_ms"]
-            lines.append(f"| {label} / {name} | {timing['p50_ms']:.0f} / {timing['p95_ms']:.0f} | {r['audio_before_clip_end']}/{r['clips']} | {r['wer_pct']}% | {r['critical_mismatches']} | {r['spoken_matches_translation']}/{r['clips']} |")
+            delay = f"{timing['p50_ms']:.0f} / {timing['p95_ms']:.0f} (n={timing['n']})" if timing else "N/A"
+            lines.append(f"| {label} / {name} | {delay} | {r['audio_before_clip_end']}/{r['clips']} | {r['complete']}/{r['clips']} | {r['wer_pct']}% | {r['critical_mismatches']} | {r['spoken_matches_translation']}/{r['clips']} |")
     lines += ["", "Negative latency means synthesized audio was ready before the source WAV ended. "
               "Groq includes a modeled 300 ms local VAD delay; Soniox capture is paced and 1.5 s of trailing silence precedes EOF. "
               "Both use the same warmed Piper voice. Connection setup is separately measured; first WAV ready is not actual playback or call latency. "
+              "Latency percentiles exclude missing audio but completeness includes every clip; missing STT is scored as empty. "
               "One pass, small synthetic corpus; translation meaning requires review."]
     summary = "\n".join(lines) + "\n"
     (folder / "summary.md").write_text(summary)
