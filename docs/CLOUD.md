@@ -1,12 +1,16 @@
-# Experimental hybrid mode (cloud STT / MT, local TTS)
+# Recommended hybrid mode (cloud STT / MT, local TTS)
 
-The default remains offline. The hybrid profile is opt-in until it beats the
-local profile on the same held-out voice recordings and passes human translation
-and remote-call checks. No API account is required to use local mode.
+The recommended profile for **new** configs is Groq Turbo + cloud MT + local
+TTS, based on the real synthetic A/B results below. `voxbridge init-config`
+now selects hybrid; `--profile local` stays fully offline and
+`--profile dummy` is for audio routing tests. Existing configs are unchanged.
+Starting the gateway still requires the user's API key and explicit
+`--allow-cloud`; generation of a config cannot send audio. Real human voice
+and full Windows call performance still need validation.
 
 The gateway exposes the same OpenAI-style HTTP contracts that VoxBridge already
 uses; the audio path and TTS engine are unchanged. Groq Whisper Large V3 Turbo
-(default **within the hybrid profile**), Groq Whisper Large V3 and Deepgram Nova-3
+(default within the hybrid profile), Groq Whisper Large V3 and Deepgram Nova-3
 are selectable STT providers. Groq GPT-OSS 20B is the optional MT provider.
 The initial gateway submits a WAV after VAD closes a turn; Deepgram here uses
 its prerecorded HTTP endpoint, not its WebSocket streaming endpoint. Neither
@@ -52,8 +56,9 @@ complete synthesized WAV, not time to the listener's first audible word.
    outbound es → en; the adapters accept both es and en, but Piper needs the
    appropriate voice for the reverse direction. Existing Coqui TTS setups can
    keep their own local TTS URL; verify latency separately.
-5. Copy `configs/hybrid-cpu.toml` to the ignored `voxbridge.toml` (back up
-   any existing local config first). Set the exact microphone and VB-Cable
+5. Run `voxbridge init-config` for a new ignored `voxbridge.toml` or copy
+   `configs/hybrid-cpu.toml` to a new file. Existing configs are protected
+   from overwrite; preserve a backup before manually migrating. Set the exact microphone and VB-Cable
    device names. If using local MT, change translator_endpoint to
    `http://127.0.0.1:8082/v1/chat/completions` and translator_model to
    `opus-mt`. Keep `partial_transcripts = false` to avoid repeated paid
@@ -127,9 +132,8 @@ python -m unittest discover -s tests -v
 
 Offline tests use fake upstream HTTP responses to verify multipart WAVs,
 provider selection and auth, translation direction, cost accounting, failure
-handling, and benchmark integration. They never call paid APIs. The real
-cloud latency and quality remain unmeasured until credentials and network
-access are available. Do not make cloud the default solely on mock timings.
+handling, and benchmark integration. They never call paid APIs. The real cloud results below were measured separately on the same runner
+with the actual Groq APIs. No mock timing is used in that comparison.
 
 Local reference rerun (six synthetic Spanish clips from the previous sweep,
 three passes, warm-up excluded, Linux CPU, faster-whisper small INT8 beam 2,
@@ -148,7 +152,7 @@ variable or a committed file). The repository owner can add the
 `run-cloud-benchmark` label to a same-repository pull request targeting
 `main`, or manually dispatch **Explicit Groq A/B benchmark** once the
 workflow is available on the default branch. The owner must explicitly
-label again to rerun; ordinary pushes/updates do not trigger paid requests.
+remove and re-add the label to rerun; ordinary pushes/updates do not trigger paid requests.
 The key is available only to the live benchmark step, and not to the model
 download or local speech engine subprocesses.
 
@@ -163,3 +167,35 @@ is reported even if a candidate fails; review the synthetic translations
 in the run log before adopting the cloud profile. Synthetic speech and a
 shared CI runner cannot establish actual Windows/live-call latency or
 quality on a human voice.
+
+## Real Groq results — 21 December 2026
+
+[GitHub Actions run 50913237399](https://github.com/marcell93/VoxBridge/actions/runs/50913237399),
+12 synthetic eSpeak NG Spanish prompts × 2 measured repeats, same Linux CPU
+runner and Piper voice, no warm-up or quota pacing included in stage timings.
+
+| Mode | STT p50/p95 (ms) | MT p50/p95 (ms) | Total p50/p95 (ms) | WER | Critical / empty | Estimated USD/input audio hour |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local | 1112 / 1173 | 123 / 183 | 1293 / 1423 | 15.38% | 2 / 0 | 0 |
+| Groq Turbo | 357 / 810 | 234 / 393 | 706 / 1296 | 3.85% | 0 / 0 | 0.2205 |
+| Groq Large V3 | 332 / 908 | 254 / 525 | 626 / 1264 | 3.85% | 0 / 0 | 0.5280 |
+
+Turbo reduced total median latency by 45.4%, STT median by 67.9%, and WER
+by 75%. Large V3 was 80 ms faster at the total median, but gave the same WER
+with 2.4× the estimated input-hour cost. Both preserved numbers/negations on
+all 24 measured turns. Manual review of the 12 synthetic translations found
+that Groq corrected the local engine's conspicuous meaning errors for server,
+15 users, screen sharing and pull request; the remaining strict WER includes
+accent and dialect normalization. No human-voice generalization is implied.
+
+The strict stage-by-stage gate correctly flagged **slower MT** p50/p95 for
+both hybrid candidates (the local OPUS-MT stage alone is quicker, but its
+translations were worse). Large V3 also exceeded the USD 0.25 cost objective.
+We explicitly prioritize the lower total latency, lower WER, preserved meaning
+and Turbo's cost below the target, rather than hiding the MT-stage regression.
+Turbo is the recommended default for new configs, with explicit consent still
+required to run the gateway. Keep the local alternative and validate with real
+Windows audio/Slack/Teams; no automatic fallback or existing config migration.
+
+Estimated total successful-request spend for the two cloud trials including
+warm-ups: USD 0.0120 (not an invoice).

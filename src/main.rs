@@ -2,20 +2,21 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 use voxbridge::audio::devices::{list_devices, DeviceInfo, DeviceKind};
+use voxbridge::audio::windows_routing::{
+    disable_call_mic_override, enable_call_mic_override, toggle_call_mic_override,
+};
+use voxbridge::bench_translate::run_bench_translate;
 use voxbridge::config::Config;
 use voxbridge::controls::FeatureControls;
 use voxbridge::doctor::{print_doctor_report, run_doctor};
 use voxbridge::pipeline::subtitles::format_partial;
 use voxbridge::pipeline::PipelineEvent;
 use voxbridge::session::{BridgeSession, SessionMode};
-use voxbridge::audio::windows_routing::{
-    disable_call_mic_override, enable_call_mic_override, toggle_call_mic_override,
-};
-use voxbridge::bench_translate::run_bench_translate;
 use voxbridge::setup_audio::run_setup_audio;
 use voxbridge::setup_local::run_setup_local;
 
@@ -41,6 +42,9 @@ enum Commands {
         /// Output path for the example config.
         #[arg(long, default_value = "voxbridge.toml")]
         path: PathBuf,
+        /// Use the recommended Groq hybrid profile, fully local CPU, or dummy routing.
+        #[arg(long, value_enum, default_value_t = ConfigProfile::Hybrid)]
+        profile: ConfigProfile,
     },
     /// Diagnose audio devices, config, and optional binaries.
     Doctor {
@@ -113,6 +117,13 @@ enum Commands {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ConfigProfile {
+    Hybrid,
+    Local,
+    Dummy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum RunMode {
     Bidirectional,
     #[value(name = "outbound-only")]
@@ -145,7 +156,7 @@ async fn main() -> ExitCode {
 
     let result = match cli.command {
         Commands::Devices => cmd_devices(),
-        Commands::InitConfig { path } => cmd_init_config(path),
+        Commands::InitConfig { path, profile } => cmd_init_config(path, profile),
         Commands::Doctor { config } => cmd_doctor(config),
         Commands::SetupLocal { config } => cmd_setup_local(config),
         Commands::SetupAudio {
@@ -193,8 +204,8 @@ async fn main() -> ExitCode {
 }
 
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,voxbridge=info"));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,voxbridge=info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -227,17 +238,105 @@ fn print_device(d: &DeviceInfo) {
     );
 }
 
-fn cmd_init_config(path: PathBuf) -> Result<()> {
-    if path.exists() {
-        anyhow::bail!(
-            "refusing to overwrite existing file {}; remove it first or choose another --path",
-            path.display()
-        );
+fn cmd_init_config(path: PathBuf, profile: ConfigProfile) -> Result<()> {
+    let contents = match profile {
+        ConfigProfile::Hybrid => include_str!("../configs/hybrid-cpu.toml").to_owned(),
+        ConfigProfile::Local => include_str!("../configs/local-cpu.toml").to_owned(),
+        ConfigProfile::Dummy => Config::default().to_toml_string()?,
+    };
+    Config::parse_toml(&contents)?;
+    // Never overwrite existing device selections or silently migrate users.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| {
+            format!(
+                "refusing to overwrite or unable to create {}; choose another --path",
+                path.display()
+            )
+        })?;
+    file.write_all(contents.as_bytes())
+        .with_context(|| format!("write config {}", path.display()))?;
+    println!("Wrote {:?} configuration to {}", profile, path.display());
+    if profile == ConfigProfile::Hybrid {
+        println!("Cloud speech is opt-in: set GROQ_API_KEY in the gateway terminal and start");
+        println!("  python scripts/cloud_http_server.py --allow-cloud --stt groq");
+        println!("Start local Piper too. See docs/CLOUD.md. Use --profile local to stay offline.");
+    } else if profile == ConfigProfile::Local {
+        println!("Start local Whisper, OPUS-MT and Piper (docs/LOCAL_CPU.md).");
     }
-    Config::write_example(&path)?;
-    println!("Wrote example configuration to {}", path.display());
-    println!("Edit device names using `voxbridge devices`, then open the panel with `voxbridge gui`.");
+    println!(
+        "Edit device names using `voxbridge devices`, then open the panel with `voxbridge gui`."
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod init_config_tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_is_default_for_new_config_but_not_existing_files() {
+        let cli = Cli::try_parse_from(["voxbridge", "init-config"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::InitConfig {
+                profile: ConfigProfile::Hybrid,
+                ..
+            }
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.toml");
+        cmd_init_config(path.clone(), ConfigProfile::Hybrid).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(
+            cfg.providers.stt_endpoint.as_deref(),
+            Some("http://127.0.0.1:8084/v1/audio/transcriptions")
+        );
+        assert_eq!(
+            cfg.providers.translator_endpoint.as_deref(),
+            Some("http://127.0.0.1:8084/v1/chat/completions")
+        );
+        assert_eq!(
+            cfg.providers.tts_endpoint.as_deref(),
+            Some("http://127.0.0.1:8081/v1/tts")
+        );
+        assert!(cfg.providers.stt_api_key.is_none());
+        assert!(!cfg.pipeline.partial_transcripts);
+        let old = std::fs::read(&path).unwrap();
+        assert!(cmd_init_config(path.clone(), ConfigProfile::Local).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn local_and_dummy_are_explicit_options() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, profile, port) in [
+            ("local", ConfigProfile::Local, ":8080/"),
+            ("dummy", ConfigProfile::Dummy, ":8080/"),
+        ] {
+            let cli = Cli::try_parse_from(["voxbridge", "init-config", "--profile", name]).unwrap();
+            assert!(matches!(cli.command, Commands::InitConfig { profile: p, .. } if p == profile));
+            let path = dir.path().join(format!("{name}.toml"));
+            cmd_init_config(path.clone(), profile).unwrap();
+            let cfg = Config::load(&path).unwrap();
+            assert!(cfg
+                .providers
+                .stt_endpoint
+                .as_deref()
+                .unwrap()
+                .contains(port));
+            assert_eq!(
+                cfg.providers.stt,
+                if profile == ConfigProfile::Local {
+                    "http"
+                } else {
+                    "dummy"
+                }
+            );
+        }
+    }
 }
 
 fn cmd_doctor(config: PathBuf) -> Result<()> {
@@ -307,11 +406,7 @@ fn cmd_gui(config: PathBuf) -> Result<()> {
     voxbridge::gui::run_gui(config)
 }
 
-async fn cmd_run(
-    config_path: PathBuf,
-    mode: RunMode,
-    subtitle_log: Option<PathBuf>,
-) -> Result<()> {
+async fn cmd_run(config_path: PathBuf, mode: RunMode, subtitle_log: Option<PathBuf>) -> Result<()> {
     let mut config = Config::load(&config_path)?;
     if let Some(path) = subtitle_log {
         config.subtitle_log = Some(path.display().to_string());
