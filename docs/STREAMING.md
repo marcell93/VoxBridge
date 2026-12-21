@@ -184,3 +184,53 @@ critical STT errors, fallback attempts, omitted-tail warnings,
 before-source-end audio, and an **ideal** sequential playback-end estimate
 from synthesized WAV durations. No paid test on normal pushes.
 Thresholds are hypotheses to measure, not accuracy guarantees.
+
+### Measured quality experiment — 2026-12-21
+
+[Successful owner-triggered workflow 50923190448](https://github.com/marcell93/VoxBridge/actions/runs/50923190448)
+on `ae90c5b`. Ordinary headless CI also passed. One measured pass per mode,
+same local Piper voice and fixed generated audio: the 14 original clips
+plus four held-out prompts at varied eSpeak speeds/voices.
+
+| Corpus / mode | First audio after clip p50 / p95 (ms) | Complete | Early audio | WER | Critical STT | Fallback turns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 short / tuned | 107 / 338 (n=10) | 10/12 | 0/12 | 19.23% | 0 | 0 |
+| 12 short / guarded | 186 / 2146 (n=12) | 12/12 | 1/12 | 3.85% | 0 | 2 |
+| 2 long / tuned | -8426 / -7671 (n=2) | 2/2 | 2/2 | 2.33% | 1 | 0 |
+| 2 long / guarded | -8417 / -7655 (n=2) | 2/2 | 2/2 | 2.33% | 1 | 0 |
+| 4 holdout / tuned | 142 / 296 (n=4) | 4/4 | 0/4 | 6.90% | 0 | 0 |
+| 4 holdout / guarded | 148 / 345 (n=4) | 4/4 | 0/4 | 6.90% | 0 | 0 |
+| All 18 / tuned | 116 / 338 (n=16) | 16/18 | 2/18 | 10.48% | 1 | 0 |
+| All 18 / guarded | 148 / 2146 (n=18) | 18/18 | 3/18 | 4.03% | 1 | 2 |
+
+Historical identical 12-clip corpus: Groq Turbo batch 772/963 ms, 12/12,
+3.85% WER; original Soniox 155/341 ms (n=10), 10/12, 25% WER. These
+historical rows were measured on a different runner invocation. The tuned
+context corrected “servidor” in both short examples, including the previous
+invented negation, but still missed the same two prompts. The Groq guard
+recovered both: “¿Podés compartir tu pantalla?” at 2146 ms and “Ya revisé
+el pull request.” at 1907 ms. Only two of 18 clips invoked Groq recovery;
+zero warnings, spoken text matched final MT for 18/18 guarded clips.
+Thus the same 12-clip WER improved from 25% to 3.85%, with 100% completion
+and a 186 ms median first-audio-ready delay (75.9% below historical Groq).
+The p95 of 2146 ms is worse than historical Groq, because of the recovery
+tail. Long clips still produced first audio about 7.7–8.4 seconds early.
+
+Quality limitations: the long-corpus numeric mismatch is the reference
+spelling “cincuenta” vs transcription “50”, not a changed quantity.
+However the fourth holdout question (“¿Me mandás el enlace cuando termine
+la llamada?”) was interpreted as a past statement despite high estimated
+confidence (about .94 guarded). “Jueves de mañana” is still translated
+incorrectly. Confidence and WER cannot guarantee semantic correctness.
+The benchmark publishes ideal sequential playout-end estimates in JSON
+artifacts, not actual device/remote-call measurements.
+
+**Decision:** guarded streaming is now the recommended *experimental*
+streaming route for a hands-on trial. Keep Groq Turbo as the application
+default: recovery p95 misses the proposed 700 ms target, corpus is small
+and synthetic, and semantic/real-voice validation is still required.
+Next experiment: begin recovery earlier on speech with no provisional
+output, use a small calibrated local-VAD deadline, without double
+publishing competing audio or incurring Groq on all normal turns.
+Investigate semantic/context improvements separately and test real
+consented ES/EN audio, including Rioplatense speech and noisy calls.

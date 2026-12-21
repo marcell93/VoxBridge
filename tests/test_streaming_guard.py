@@ -167,3 +167,96 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(await reader.readline())["kind"], "finished")
             writer.close()
             await writer.wait_closed()
+
+    async def test_silence_never_connects_or_uses_paid_fallback(self):
+        calls = []
+        @asynccontextmanager
+        async def factory(*_):
+            calls.append("soniox")
+            yield EmptySocket()
+        async def fallback(*_):
+            calls.append("groq")
+            return "unexpected", "unexpected"
+
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback)
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(b'{"source":"es","target":"en"}\n')
+            await writer.drain()
+            self.assertEqual(json.loads(await reader.readline())["kind"], "ready")
+            writer.write((struct.pack("<I", 640) + bytes(640)) * 50 + struct.pack("<I", 0))
+            await writer.drain()
+            self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 2))["kind"], "finished")
+            self.assertEqual(calls, [])
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_disconnect_cancels_pending_recovery_without_speech(self):
+        started, cancelled = asyncio.Event(), asyncio.Event()
+        @asynccontextmanager
+        async def factory(*_):
+            yield EmptySocket()
+        async def fallback(*_):
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                cancelled.set()
+
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback)
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(b'{"source":"es","target":"en"}\n')
+            await writer.drain()
+            self.assertEqual(json.loads(await reader.readline())["kind"], "ready")
+            tone = struct.pack("<h", 3000) * 320
+            frames = [tone] * 10 + [bytes(640)] * 31
+            writer.write(b"".join(struct.pack("<I", len(frame)) + frame for frame in frames))
+            await writer.drain()
+            await asyncio.wait_for(started.wait(), 2)
+            writer.close()
+            await writer.wait_closed()
+            await asyncio.wait_for(cancelled.wait(), 2)
+
+    async def test_two_turns_recover_once_each_in_order(self):
+        sockets, calls = [], []
+        @asynccontextmanager
+        async def factory(*_):
+            socket = EmptySocket()
+            sockets.append(socket)
+            yield socket
+        async def fallback(*_):
+            calls.append(len(calls) + 1)
+            return f"Frase {calls[-1]}", f"Turn {calls[-1]}"
+
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback)
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(b'{"source":"es","target":"en"}\n')
+            await writer.drain()
+            self.assertEqual(json.loads(await reader.readline())["kind"], "ready")
+            tone = struct.pack("<h", 3000) * 320
+            frames = ([tone] * 10 + [bytes(640)] * 31) * 2
+            writer.write(b"".join(struct.pack("<I", len(frame)) + frame for frame in frames) + struct.pack("<I", 0))
+            await writer.drain()
+            speech = []
+            while True:
+                event = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                if event["kind"] == "speech":
+                    speech.append(event["text"])
+                if event["kind"] == "finished":
+                    break
+            self.assertEqual(speech, ["Turn 1", "Turn 2"])
+            self.assertEqual(len(sockets), 2)
+            self.assertEqual(calls, [1, 2])
+            writer.close()
+            await writer.wait_closed()
