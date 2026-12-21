@@ -367,3 +367,45 @@ The long-utterance median improved by 69.6%; measurement stops at first
 complete audio frame, not actual output hardware. Streaming total synthesis
 time was 211/290 ms (long p50/p95). Keep experimental settings opt-in until
 real call testing and translation semantic review.
+
+### Quiet-input retest result
+
+[Run 50928260311](https://github.com/marcell93/VoxBridge/actions/runs/50928260311)
+completed all four paid shards and aggregate scoring: **80/80 exact matched
+clips measured**, using the original checksum-verified waveform artifacts.
+No additional synthetic voices were passed off as human recordings.
+
+| Group | Old completion → quiet input | Old WER → quiet input WER | Quiet input integer-normalized WER | Quiet input p50/p95 ms |
+|---|---:|---:|---:|---:|
+| All matched clips | 65/80 → 80/80 | 36.17% → 7.30% | 5.77% | 194/754 |
+| Human read speech | 25/40 → 40/40 | 41.86% → 4.57% | 3.86% | -266/629 |
+| Human English | 5/20 → 20/20 | 77.53% → 6.85% | 6.30% | -195/302 |
+| Human Spanish | 20/20 → 20/20 | 2.99% → 2.09% | 1.19% | -285/754 |
+| Synthetic controls | 40/40 → 40/40 | 16.67% → 16.67% | 12.44% | 321/1552 |
+
+The 80 matched samples use the early recovery route in both versions;
+the quiet route made 11 speculative starts and 4 Groq recoveries, versus
+10 starts and 4 recoveries before. First-WAV p50 improved from 272 to 194 ms,
+but p95 rose from 562 to 754 ms because previously missing audio is now timed.
+Latency remains measured from end of source WAV, not physical end of speech
+or device playback. Negative values indicate audio was available before the
+recording ended. Integer-normalized WER is a limited lexical diagnostic;
+character overlap is not translation accuracy. Some synthetic high-confidence
+transcriptions still invert meaning, misrecognize technical terms, or miss
+names/numbers. Do not equate low WER to faithful speech translation.
+
+**Recommended experimental streaming launch** for a local machine with both
+paid gateways enabled:
+
+```bash
+python scripts/streaming_gateway.py --allow-cloud --fallback-groq --context software --quiet-input
+```
+
+Optionally add `--speculate-ms 300` for the earlier recovery experiment, and
+configure the separate Piper `http-stream` endpoint if the modern Piper model
+is installed. Keep the Groq Turbo default and ordinary guarded parameters
+unchanged unless running the explicit streaming profile. The exact matched
+retest supports using quiet input for low-volume signals; it does not establish
+how it behaves with a real room noise floor or two overlapping speakers. Verify
+with live microphones, both directions, physical headphone/virtual-cable
+playback, and a larger set of spontaneous human conversations before promotion.
