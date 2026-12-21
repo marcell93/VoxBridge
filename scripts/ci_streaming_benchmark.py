@@ -66,7 +66,7 @@ async def stream_clip(port, clip, client):
     try:
         first = json.loads(await asyncio.wait_for(reader.readline(), 12))
         if first["kind"] != "ready":
-            raise RuntimeError("Soniox connection failed; confirm key, billing and permissions")
+            raise RuntimeError("Soniox connection failed: " + first.get("text", "unknown gateway response"))
         connection_ms = ms(connect_started)
         with wave.open(io.BytesIO(clip.audio), "rb") as f:
             pcm = f.readframes(f.getnframes())
@@ -100,7 +100,7 @@ async def stream_clip(port, clip, client):
                 event = json.loads(raw)
                 kind = event["kind"]
                 if kind == "error":
-                    raise RuntimeError("Soniox stream rejected or interrupted; check quota and model access")
+                    raise RuntimeError(event.get("text", "Soniox stream rejected or interrupted"))
                 if kind == "finished":
                     await speech.put(None)
                     return

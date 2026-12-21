@@ -28,6 +28,25 @@ MAX_TEXT = 32_768
 SENTENCE = re.compile(r"[!?](?=\s)|(?<!\d)\.(?=\s)")
 
 
+class ProviderError(RuntimeError):
+    """Safe diagnostics: only bounded machine codes and known config fields."""
+
+    def __init__(self, message):
+        code = message.get("error_code")
+        kind = message.get("error_type", "")
+        if not isinstance(code, int) or not 100 <= code <= 599:
+            code = "unknown"
+        if not isinstance(kind, str) or not re.fullmatch(r"[a-z_]{1,48}", kind):
+            kind = "unknown"
+        raw = str(message.get("error_message", "")).lower()
+        fields = [field for field in ("model", "translation", "language_hints",
+                  "max_endpoint_delay_ms", "audio_format", "sample_rate", "num_channels",
+                  "billing", "credit", "quota", "permission", "region", "api_key")
+                  if field in raw]
+        super().__init__(f"Soniox error {code} ({kind})" +
+                         (f"; related fields: {', '.join(fields)}" if fields else ""))
+
+
 class Tokens:
     """Only final tokens can be spoken; provisional tokens replace captions."""
 
@@ -51,7 +70,7 @@ class Tokens:
     def ingest(self, message):
         if message.get("error_code") is not None:
             # Provider error bodies can contain sensitive input; don't log them.
-            raise RuntimeError("Soniox rejected or interrupted the stream")
+            raise ProviderError(message)
         events, provisional = [], ""
         for token in message.get("tokens", []):
             text = token["text"]
@@ -161,9 +180,15 @@ async def handle_client(reader, writer, key, session_factory=soniox_session):
                 await asyncio.gather(*tasks, return_exceptions=True)
     except (asyncio.IncompleteReadError, ConnectionError):
         pass  # Client left, including mute/stop. Never play buffered output.
-    except Exception:
+    except Exception as exc:
+        # Never emit arbitrary provider exception messages / credentials.
+        if isinstance(exc, ProviderError):
+            detail = str(exc)
+        else:
+            detail = f"Streaming connection failed ({type(exc).__name__})"
+        print(detail, flush=True)
         try:
-            await emit({"kind": "error", "text": "Streaming connection failed; check gateway, key and quota"})
+            await emit({"kind": "error", "text": detail})
         except Exception:
             pass
     finally:
