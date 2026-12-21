@@ -129,7 +129,7 @@ def replay(client, clip: Clip, full: bool, *, cloud=False, cloud_mt=False,
     return text, translation, elapsed
 
 
-def run(client, clips, digest, *, full, repeats, show_text=False, cloud=False):
+def run(client, clips, digest, *, full, repeats, show_text=False, cloud=False, pace_seconds=0):
     health = client.get((CLOUD if cloud else STT) + "/health").raise_for_status().json()
     if bool(health.get("cloud")) != cloud:
         raise ValueError("cloud mode must be explicitly selected with --cloud")
@@ -138,7 +138,12 @@ def run(client, clips, digest, *, full, repeats, show_text=False, cloud=False):
 
     def replay_one(clip):
         if cloud:
-            return replay(client, clip, full, cloud=True, cloud_mt=cloud_mt, costs=costs)
+            result = replay(client, clip, full, cloud=True, cloud_mt=cloud_mt, costs=costs)
+            # Wait between turns outside the recorded STT/MT/TTS timings. This
+            # keeps deliberate quota pacing out of the latency comparisons.
+            if pace_seconds:
+                time.sleep(pace_seconds)
+            return result
         return replay(client, clip, full)
     if health.get("save_clips") is not False:
         raise ValueError("restart Whisper with VOXBRIDGE_SAVE_CLIPS=0 to keep test audio out of calibration")
@@ -239,6 +244,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--tolerance-pct", type=float, default=10)
+    parser.add_argument("--pace-seconds", type=float, default=0,
+                        help="wait between cloud turns, outside measured timings")
     parser.add_argument("--max-cost-per-hour", type=float,
                         help="optional maximum estimated USD per input audio hour (cloud only)")
     parser.add_argument("--min-speedup-pct", type=float, default=0,
@@ -251,6 +258,9 @@ def main(argv=None):
     if (not math.isfinite(args.min_speedup_pct) or not 0 <= args.min_speedup_pct < 100
             or (args.min_speedup_pct and not args.baseline)):
         parser.error("--min-speedup-pct needs a baseline and a value from 0 to under 100")
+    if (not math.isfinite(args.pace_seconds) or args.pace_seconds < 0
+            or (args.pace_seconds and not args.cloud)):
+        parser.error("--pace-seconds requires --cloud and a finite non-negative delay")
     if args.max_cost_per_hour is not None and (
         not args.cloud or not math.isfinite(args.max_cost_per_hour) or args.max_cost_per_hour < 0
     ):
@@ -264,7 +274,8 @@ def main(argv=None):
         clips, digest = read_corpus(args.manifest, args.audio_dir)
         with httpx.Client(timeout=120, trust_env=False, follow_redirects=False) as client:
             report = run(client, clips, digest, full=args.full,
-                         repeats=args.repeats, show_text=args.show_text, cloud=args.cloud)
+                         repeats=args.repeats, show_text=args.show_text, cloud=args.cloud,
+                         pace_seconds=args.pace_seconds)
         failures = regressions(baseline, report, args.tolerance_pct, args.min_speedup_pct) if args.baseline else []
         if (args.max_cost_per_hour is not None and
                 report["estimated_cloud_cost_usd"]["per_hour_of_input_audio"] > args.max_cost_per_hour):

@@ -1,0 +1,67 @@
+name: Explicit Groq A/B benchmark
+
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voxbridge-cloud-benchmark
+  cancel-in-progress: false
+
+jobs:
+  speech:
+    # Never expose the key to fork PRs or trigger paid requests on normal pushes.
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'run-cloud-benchmark' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.base.ref == 'main' &&
+       github.event.sender.login == github.repository_owner) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    env:
+      BENCH_DIR: ${{ github.workspace }}/bench-local/ci
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU speech dependencies (no API credentials)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "faster-whisper==1.2.1" "transformers==4.57.3" "huggingface-hub==0.36.2" "piper-tts==1.9.2" sentencepiece numpy fastapi uvicorn python-multipart httpx
+      - name: Generate public synthetic speech and cache local models
+        run: python scripts/ci_cloud_benchmark.py prepare --folder "$BENCH_DIR"
+      - name: Local vs Groq Turbo and Large V3 (explicit live API usage)
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: python scripts/ci_cloud_benchmark.py run --folder "$BENCH_DIR"
+      - name: Upload aggregate reports and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: groq-ab-results
+          path: |
+            ${{ env.BENCH_DIR }}/local.json
+            ${{ env.BENCH_DIR }}/groq.json
+            ${{ env.BENCH_DIR }}/groq-large.json
+            ${{ env.BENCH_DIR }}/summary.md
+            ${{ env.BENCH_DIR }}/*-error.txt
+            ${{ env.BENCH_DIR }}/whisper_http_server.py-8080.log
+            ${{ env.BENCH_DIR }}/mt_http_server.py-8082.log
+            ${{ env.BENCH_DIR }}/piper_http_server.py-8081.log
+          if-no-files-found: warn

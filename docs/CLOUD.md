@@ -140,3 +140,26 @@ in some English translations. This was an in-process local HTTP-contract
 test with networking disabled, not a Windows headset or live-call measurement.
 Do not directly compare these local timings against cloud runs on a different
 machine or claim a speedup until the paired A/B test is complete.
+
+## Explicit GitHub Actions benchmark
+
+Add a repository **Actions secret** named `GROQ_API_KEY` (never a repository
+variable or a committed file). The repository owner can add the
+`run-cloud-benchmark` label to a same-repository pull request targeting
+`main`, or manually dispatch **Explicit Groq A/B benchmark** once the
+workflow is available on the default branch. The owner must explicitly
+label again to rerun; ordinary pushes/updates do not trigger paid requests.
+The key is available only to the live benchmark step, and not to the model
+download or local speech engine subprocesses.
+
+The workflow synthesizes the 12 public Spanish prompts using eSpeak NG,
+resamples to 16 kHz PCM16, caches small Whisper, OPUS-MT and Piper Lessac,
+and runs two repetitions on the same CPU runner for local, Groq Turbo and
+Groq Large V3 (same local TTS). It paces cloud turns by seven seconds
+**outside** measured timings to fit the published free-tier 10 RPM limit
+for these Groq models. No automatic retries are performed. It uploads
+aggregate reports plus local synthetic diagnostics. A quantitative gate
+is reported even if a candidate fails; review the synthetic translations
+in the run log before adopting the cloud profile. Synthetic speech and a
+shared CI runner cannot establish actual Windows/live-call latency or
+quality on a human voice.
