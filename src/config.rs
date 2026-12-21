@@ -97,14 +97,14 @@ pub struct LanguageConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderConfig {
-    /// STT backend: "dummy" | "http" | "whisper-local" (feature-gated).
+    /// STT backend: "dummy" | "http" | "whisper-local" | "soniox".
     pub stt: String,
     /// Optional HTTP endpoint for STT (OpenAI-compatible Whisper API).
     pub stt_endpoint: Option<String>,
     /// Optional API key for STT HTTP provider.
     pub stt_api_key: Option<String>,
 
-    /// Translator backend: "dummy" | "http" | "ollama".
+    /// Translator backend: "dummy" | "http" | "ollama" | "streaming".
     pub translator: String,
     /// Optional HTTP endpoint for translation.
     pub translator_endpoint: Option<String>,
@@ -367,12 +367,12 @@ impl Config {
         validate_provider(
             "stt",
             &self.providers.stt,
-            &["dummy", "http", "whisper-local"],
+            &["dummy", "http", "whisper-local", "soniox"],
         )?;
         validate_provider(
             "translator",
             &self.providers.translator,
-            &["dummy", "http", "ollama"],
+            &["dummy", "http", "ollama", "streaming"],
         )?;
         validate_provider("tts", &self.providers.tts, &["dummy", "piper", "http"])?;
 
@@ -402,6 +402,19 @@ impl Config {
         }
         if self.audio.output_gain < 0.0 {
             bail!("audio.output_gain must be >= 0");
+        }
+
+        if (self.providers.stt == "soniox") != (self.providers.translator == "streaming") {
+            bail!("soniox STT and streaming translation must be configured together");
+        }
+        if self.providers.stt == "soniox" {
+            let pair = (self.languages.source.as_str(), self.languages.target.as_str());
+            if !matches!(pair, ("es", "en") | ("en", "es")) {
+                bail!("soniox streaming currently supports es/en only");
+            }
+            if self.audio.mic_passthrough {
+                bail!("disable mic_passthrough when using soniox streaming");
+            }
         }
 
         if self.providers.stt == "http" && self.providers.stt_endpoint.is_none() {

@@ -704,6 +704,9 @@ pub fn spawn_pipeline_worker(
     echo_gate: EchoGate,
     controls: FeatureControls,
 ) -> tokio::task::JoinHandle<()> {
+    if config.providers.stt == "soniox" {
+        return super::streaming::spawn_streaming_worker(direction, config, chunk_rx, None, pcm_tx, events, echo_gate, controls);
+    }
     tokio::spawn(async move {
         let mut orch = match PipelineOrchestrator::new(direction, &config, echo_gate, controls) {
             Ok(o) => o,
@@ -749,6 +752,9 @@ pub fn spawn_inbound_pipeline_worker(
     echo_gate: EchoGate,
     controls: FeatureControls,
 ) -> tokio::task::JoinHandle<()> {
+    if config.providers.stt == "soniox" {
+        return super::streaming::spawn_streaming_worker(PipelineDirection::Inbound, config, chunk_rx, Some(original_tx), tts_tx, events, echo_gate, controls);
+    }
     tokio::spawn(async move {
         let mut orch = match PipelineOrchestrator::new(
             PipelineDirection::Inbound,

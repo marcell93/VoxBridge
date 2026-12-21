@@ -1,0 +1,47 @@
+# Experimental streaming ES -> EN (Soniox STT/MT and local Piper). See docs/STREAMING.md.
+# Select the physical mic and the virtual playback device by exact name.
+trace_log = "voxbridge-trace.jsonl"
+
+[audio]
+# input_device = "Microphone (replace with the name from voxbridge devices)"
+virtual_mic_output = "CABLE Input (VB-Audio Virtual Cable)"
+mic_passthrough = false
+sample_rate = 16000
+ring_capacity = 32000
+
+[languages]
+source = "es"
+target = "en"
+
+[providers]
+stt = "soniox"
+translator = "streaming"
+tts = "http"
+tts_endpoint = "http://127.0.0.1:8081/v1/tts"
+
+[vad]
+energy_threshold = 0.012
+hangover_ms = 300
+frame_ms = 20
+preroll_ms = 240
+adaptive = true
+adaptive_ratio = 2.0
+noise_alpha = 0.05
+
+[pipeline]
+min_utterance_ms = 400
+max_utterance_ms = 8000
+# Streaming endpointing is controlled by Soniox; local VAD limits are unused.
+partial_transcripts = true
+partial_interval_ms = 1200
+
+[features]
+audio_translation = true
+notes = false
+notes_translation = false
+subtitles = true
+
+[ducking]
+factor = 0.2
+mute_original = false
+pass_through_original = true

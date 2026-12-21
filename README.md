@@ -260,3 +260,5 @@ Licensed under either of:
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+Experimental live Soniox streaming profile and A/B test: [docs/STREAMING.md](docs/STREAMING.md).

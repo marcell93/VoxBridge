@@ -3,6 +3,7 @@
 pub mod echo_gate;
 pub mod orchestrator;
 pub mod stt;
+pub mod streaming;
 pub mod subtitles;
 pub mod translator;
 pub mod tts;
