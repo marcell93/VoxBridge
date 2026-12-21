@@ -310,3 +310,60 @@ not incremental acoustic generation inside a sentence. Device buffers,
 overlapping speakers and interruptions still need local audio tests. An
 independent, no-secret, CPU-only label `run-piper-streaming` compares 20
 identical short/multi-sentence prompts in both modes.
+
+## Measured scale and Piper results (2026-12-21)
+
+[Scale run 50926139717](https://github.com/marcell93/VoxBridge/actions/runs/50926139717)
+completed **240 unique clips + 40 paired late-recovery runs = 280 measured runs**.
+There were 200 synthetic prompts and 40 actual FLEURS read-speech recordings.
+First full Piper WAV ready relative to source clip end (missing audio excluded
+from percentiles, but not completion or WER):
+
+| Route/subset | Complete | WER | p50/p95 ms |
+|---|---:|---:|---:|
+| Early all | 225/240 | 25.22% | 246/1500 |
+| Early Spanish→English | 120/120 | 14.57% | 247/1500 |
+| Early English→Spanish | 105/120 | 34.51% | 239/596 |
+| Early synthetic | 200/200 | 16.39% | 266/1517 |
+| Early human | 25/40 | 41.86% | -292/347 |
+| Paired early (old clean-only subset) | 40/40 | 10.38% | 204/437 |
+| Paired late (same clips) | 40/40 | 10.38% | 114/525 |
+
+Failed human clips were exclusively 15 low-volume English recordings; inspecting
+their original PCM confirmed every 20 ms frame had RMS below the fixed .012
+local VAD cutoff. **No inference was even attempted for those clips**. The
+old fixed detector found only 5/20 human English utterances; an offline replay
+of the exact input WAVs with the new `--quiet-input` mode found 20/20 and
+retained onset detection on all other 220 clips. This is local onset detection
+only, not proof of cloud transcription. The new opt-in preroll noise-floor
+heuristic freezes the threshold per turn and applies capped gain (up to 64×,
+with fast reduction on louder frames and peak limits). It is not a neural VAD
+or a general noise canceller. Ordinary guard behavior unchanged.
+
+`run-quiet-retest` repeats the same 40 FLEURS clips and 40 stratified synthetic
+controls from the exact prior artifact, not regenerated samples, to measure
+the quiet-input change and assess regressions. The run is owner-only and uses
+a seven-day retained corpus; a subsequent fresh scale run may be supplied.
+
+The first paid experiment's two paired fallback turns went from 2020→1517 ms
+and 1933→1500 ms with early recovery, but the clean-only paired median was
+slower (114→204 ms) and p95 improved (525→437 ms); 23 speculative starts and
+13 recoveries over 240 clips. This does not justify switching defaults.
+Future paired selection is stratified across clean, quiet and noisy controls.
+Offline rescoring adds conservative integer normalization (all early WER
+23.76%, vs raw 25.22%) and target reference character overlap / numeric
+warnings; neither is a semantic accuracy measure.
+
+[Local Piper benchmark 50926887593](https://github.com/marcell93/VoxBridge/actions/runs/50926887593)
+on 20 utterances, same warmed bilingual voices, no paid API:
+
+| Text length | Full WAV first p50/p95 ms | First PCM frame p50/p95 ms |
+|---|---:|---:|
+| Short (10) | 39/49 | 39/48 |
+| Long (10) | 204/233 | 62/199 |
+| All (20) | 49/225 | 47/134 |
+
+The long-utterance median improved by 69.6%; measurement stops at first
+complete audio frame, not actual output hardware. Streaming total synthesis
+time was 211/290 ms (long p50/p95). Keep experimental settings opt-in until
+real call testing and translation semantic review.

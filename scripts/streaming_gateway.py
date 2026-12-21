@@ -242,7 +242,7 @@ async def handle_client(reader, writer, key, session_factory=soniox_session, *, 
             pass
 
 
-async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, fallback=False, confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, region="us"):
+async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, fallback=False, confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, region="us", quiet_input=False):
     # At most two simultaneous directions; don't queue additional cloud streams.
     active = 0
 
@@ -261,7 +261,7 @@ async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, 
                 async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as http:
                     await handle_guarded_client(reader, writer, key, factory, partial(pooled_groq_fallback, http),
                                                 min_confidence=confidence, vad_threshold=vad_threshold,
-                                                speculate_ms=speculate_ms, hangover_ms=hangover_ms)
+                                                speculate_ms=speculate_ms, hangover_ms=hangover_ms, quiet_input=quiet_input)
             else:
                 await handle_client(reader, writer, key, factory, quality=True)
         finally:
@@ -288,6 +288,8 @@ def main():
     parser.add_argument("--vad-threshold", type=float, default=.012)
     parser.add_argument("--speculate-ms", type=int, default=0,
                         help="Opt-in early Groq recovery after local silence (0 disables extra paid requests)")
+    parser.add_argument("--quiet-input", action="store_true",
+                        help="Opt-in low-volume detection and bounded per-turn microphone gain")
     parser.add_argument("--hangover-ms", type=int, default=600,
                         help="Local speech-turn silence in milliseconds (300–1200)")
     args = parser.parse_args()
@@ -301,10 +303,12 @@ def main():
     if not 300 <= args.hangover_ms <= 1200 or (args.speculate_ms and
             (not args.fallback_groq or not 200 <= args.speculate_ms < args.hangover_ms)):
         parser.error("Speculation needs --fallback-groq and 200 <= speculate-ms < hangover-ms")
+    if args.quiet_input and not args.fallback_groq:
+        parser.error("--quiet-input requires --fallback-groq")
     try:
         asyncio.run(serve(key, args.port, args.profile, args.context, args.endpoint_ms,
                           args.fallback_groq, args.min_confidence, args.vad_threshold,
-                          args.speculate_ms, args.hangover_ms, args.region))
+                          args.speculate_ms, args.hangover_ms, args.region, args.quiet_input))
     except KeyboardInterrupt:
         pass
 

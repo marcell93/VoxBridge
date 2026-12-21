@@ -5,6 +5,7 @@ from collections import Counter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from ci_streaming_scale import plan, metrics, empty_result, critical
+from streaming_diagnostics import numeric_signature, char_ngram_f1
 
 
 class ScaleTests(unittest.TestCase):
@@ -26,3 +27,19 @@ class ScaleTests(unittest.TestCase):
     def test_bilingual_negation(self):
         self.assertEqual(critical(["not", "available", "5"], "en"), ["not", "5"])
         self.assertEqual(critical(["no", "disponible", "5"], "es"), ["no", "5"])
+
+    def test_stratified_paired_examples_cover_conditions(self):
+        paired = [r for r in plan() if r["paired"]]
+        self.assertEqual(Counter(r["condition"] for r in paired),
+                         {"clean": 24, "quiet": 8, "noise-15db": 8})
+        self.assertEqual(Counter(r["shard"] for r in paired), {i: 10 for i in range(4)})
+
+    def test_integer_normalization_distinguishes_critical_numbers(self):
+        self.assertEqual(numeric_signature("ciento veinte, cuarenta y dos, quince", "es"),
+                         numeric_signature("120, 42, 15", "es"))
+        self.assertEqual(numeric_signature("one hundred and twenty, forty-two, fifteen", "en"),
+                         numeric_signature("120, 42, 15", "en"))
+        self.assertNotEqual(numeric_signature("fifty", "en"), numeric_signature("fifteen", "en"))
+        self.assertEqual(numeric_signature("seven eight nine", "en"), ["#7", "#8", "#9"])
+        self.assertEqual(char_ngram_f1("Hola mundo", "hola mundo"), 1)
+        self.assertEqual(char_ngram_f1("Hola mundo", ""), 0)

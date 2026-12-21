@@ -294,3 +294,27 @@ class SpeculationTests(GuardTests):
         await g.speculate(b"snapshot", "es", "en", self.fallback)
         self.assertFalse(g.speculated)
         self.assertIsNone(g.candidate)
+
+
+class QuietInputTests(unittest.TestCase):
+    def test_low_level_voice_detected_and_amplified_no_clipping(self):
+        from streaming_guard import QuietInput, rms
+        quiet = struct.pack("<h", 30) * 320
+        pre = [bytes(640)] * 5 + [quiet] * 5
+        old, new = QuietInput(.012), QuietInput(.012, True)
+        old.calibrate(pre)
+        new.calibrate(pre)
+        self.assertFalse(voiced(quiet, old.threshold))
+        self.assertTrue(voiced(quiet, new.threshold))
+        new.activate(pre)
+        self.assertGreater(rms(new.amplify(quiet)), rms(quiet) * 10)
+        loud = struct.pack("<h", 30000) * 320
+        self.assertLessEqual(max(abs(x[0]) for x in struct.iter_unpack("<h", new.amplify(loud))), 30000)
+
+    def test_steady_low_noise_does_not_trigger(self):
+        from streaming_guard import QuietInput
+        noise = struct.pack("<h", 25) * 320
+        input_level = QuietInput(.012, True)
+        input_level.calibrate([noise] * 10)
+        self.assertFalse(voiced(noise, input_level.threshold))
+        self.assertFalse(voiced(bytes(640), input_level.threshold))

@@ -23,6 +23,7 @@ import bench_speech as bench
 from ci_cloud_benchmark import PIPER_REPO, PIPER_SUBDIR, PIPER_NAME, service
 from ci_streaming_benchmark import stream_clip
 from streaming_gateway import soniox_session
+from streaming_diagnostics import diagnostics
 from streaming_guard import handle_guarded_client, pooled_groq_fallback
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +53,7 @@ def plan():
                          "topic": pair["topic"], "origin": "synthetic",
                          "voice": VOICES[source][i % 4], "speed": [145, 175, 155, 195, 135][i % 5],
                          "condition": ["clean", "clean", "quiet", "noise-15db", "clean"][i % 5],
-                         "shard": (i + j * 2) % SHARDS, "paired": i % 5 == 0})
+                         "shard": (i + j * 2) % SHARDS, "paired": i % 5 == (i // 5) % 5})
     if len(rows) != SYNTHETIC or len({(r["source"], r["text"]) for r in rows}) != SYNTHETIC:
         raise ValueError("Expected 200 distinct authored utterances")
     return rows
@@ -170,16 +171,18 @@ def empty_result(error):
             "warnings": [], "confidences": []}
 
 
-async def run_rows(folder, rows, key, output):
+async def run_rows(folder, rows, key, output, *, quiet_retest=False):
     factory = partial(soniox_session, profile="tuned", context="software", endpoint_ms=800)
     results = []
     async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as backup, \
             httpx.AsyncClient(timeout=20, trust_env=False) as tts:
         fallback = partial(pooled_groq_fallback, backup)
-        for mode, selected in (("early", rows), ("late", [r for r in rows if r["paired"]])):
+        variants = (("quiet", rows),) if quiet_retest else (("early", rows), ("late", [r for r in rows if r["paired"]]))
+        for mode, selected in variants:
             async def handler(reader, writer):
                 await handle_guarded_client(reader, writer, key, factory, fallback,
-                                            speculate_ms=300 if mode == "early" else 0)
+                                            speculate_ms=300 if mode != "late" else 0,
+                                            quiet_input=quiet_retest)
             server = await asyncio.start_server(handler, "127.0.0.1", 0)
             async with server:
                 port = server.sockets[0].getsockname()[1]
@@ -205,7 +208,7 @@ async def run_rows(folder, rows, key, output):
                         raise RuntimeError("Five consecutive provider failures; aborting shard")
 
 
-def run(folder, shard, models):
+def run(folder, shard, models, *, quiet_retest=False):
     key = os.environ.get("SONIOX_API_KEY", "").strip()
     groq = os.environ.get("GROQ_API_KEY", "").strip()
     if not key or not groq:
@@ -217,6 +220,8 @@ def run(folder, shard, models):
             any(not 0 < r["duration_ms"] <= 25000 for r in rows):
         raise ValueError("Invalid or unbounded benchmark corpus")
     selected = [r for r in rows if r["shard"] == shard]
+    if quiet_retest:
+        selected = select_quiet_retest(selected)
     if len(selected) > 70 or sum(r["paired"] for r in selected) > 12:
         raise ValueError("Shard budget exceeded")
     env = {k: v for k, v in os.environ.items()
@@ -227,7 +232,60 @@ def run(folder, shard, models):
             service(client, folder, "piper_http_server.py", 8081, env), \
             service(client, folder, "cloud_http_server.py", 8084,
                     env | {"GROQ_API_KEY": groq}, "--allow-cloud", "--stt", "groq"):
-        asyncio.run(run_rows(folder, selected, key, folder / f"shard-{shard}.json"))
+        output = folder / (f"quiet-shard-{shard}.json" if quiet_retest else f"shard-{shard}.json")
+        asyncio.run(run_rows(folder, selected, key, output, quiet_retest=quiet_retest))
+
+
+def select_quiet_retest(rows):
+    """40 human clips + 40 matched synthetic controls across four shards."""
+    human = [r for r in rows if r["origin"] == "FLEURS"]
+    synthetic = []
+    for source in ("es", "en"):
+        for condition, count in (("quiet", 2), ("noise-15db", 2), ("clean", 1)):
+            candidates = sorted((r for r in rows if r["source"] == source and
+                                 r["condition"] == condition and r["origin"] == "synthetic"),
+                                key=lambda r: r["id"])
+            synthetic.extend(candidates[:count])
+    return human + synthetic
+
+
+def quiet_aggregate(folder, baseline, corpus):
+    old = [r for p in baseline.rglob("shard-*.json") for r in json.loads(p.read_text())
+           if r["mode"] == "early"]
+    new = [r for p in folder.rglob("quiet-shard-*.json") for r in json.loads(p.read_text())]
+    manifest = json.loads((corpus / "manifest.json").read_text())
+    expected = {r["id"] for shard in range(SHARDS)
+                for r in select_quiet_retest([r for r in manifest if r["shard"] == shard])}
+    got = {r["sample"]["id"] for r in new}
+    old = [r for r in old if r["sample"]["id"] in expected]
+    complete = got == expected and len(new) == len(expected) and len(old) == len(expected)
+    reports = {}
+    for mode, records in (("old", old), ("quiet", new)):
+        for name, predicate in (("all", lambda s: True),
+                                ("human", lambda s: s["origin"] == "FLEURS"),
+                                ("human-en", lambda s: s["origin"] == "FLEURS" and s["source"] == "en"),
+                                ("human-es", lambda s: s["origin"] == "FLEURS" and s["source"] == "es"),
+                                ("synthetic", lambda s: s["origin"] == "synthetic")):
+            subset = [r for r in records if predicate(r["sample"])]
+            if subset:
+                reports[f"{mode}/{name}"] = metrics(subset)
+    (folder / "quiet-summary.json").write_text(json.dumps({"complete": complete, "groups": reports}, indent=2))
+    lines = ["# Quiet input retest", "", f"Measured {len(new)}/{len(expected)} exact matched clips.",
+             "", "| Mode/group | Complete | WER | Normalized WER | First audio p50/p95 ms | Fallback | Speculative |",
+             "|---|---:|---:|---:|---:|---:|---:|"]
+    for name, r in reports.items():
+        t = r["first_audio_after_clip_ms"]
+        ms = f"{t['p50_ms']:.0f}/{t['p95_ms']:.0f} (n={t['n']})" if t else "N/A"
+        lines.append(f"| {name} | {r['complete']}/{r['n']} | {r['wer_pct']}% | "
+                     f"{r['diagnostics']['number_normalized_wer_pct']}% | {ms} | {r['groq_recoveries']} | {r['speculative_requests']} |")
+    summary = "\n".join(lines) + "\n"
+    print(summary, flush=True)
+    (folder / "quiet-summary.md").write_text(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(summary)
+    if not complete:
+        raise RuntimeError("Incomplete quiet retest; partial results retained")
 
 
 def critical(tokens, lang):
@@ -259,6 +317,7 @@ def metrics(records):
             "groq_recoveries": sum(len(r["fallback_requests"]) for r in results),
             "speculative_requests": sum(len(r["speculations"]) for r in results),
             "warnings": sum(bool(r["warnings"]) for r in results),
+            "diagnostics": diagnostics(records),
             "spoken_matches_mt": sum(bool(r["spoken"]) and bench.words(r["spoken"]) ==
                                      bench.words(r["translation"]) for r in results)}
 
@@ -295,10 +354,17 @@ def aggregate(folder, corpus):
         t = r["first_audio_after_clip_ms"]
         ms = f"{t['p50_ms']:.0f}/{t['p95_ms']:.0f} (n={t['n']})" if t else "N/A"
         lines.append(f"| {name} | {r['complete']}/{r['n']} | {r['wer_pct']}% | {r['critical_lexical_mismatches']} | {ms} | {r['groq_recoveries']} | {r['speculative_requests']} |")
+    lines += ["", "### Additional lexical diagnostics", "",
+              "| Set | Integer-normalized WER | Source numeric warnings | Translation numeric warnings | Mean character n-gram F1 |",
+              "|---|---:|---:|---:|---:|"]
+    for name, r in reports.items():
+        d = r["diagnostics"]
+        src, tgt, mt = d["source_number_warning"], d["translation_number_warning"], d["translation_char_ngram_f1"]
+        lines.append(f"| {name} | {d['number_normalized_wer_pct']}% | {src['mismatches']}/{src['n']} | {tgt['mismatches']}/{tgt['n']} | {mt['mean']} (n={mt['n']}) |")
     lines += ["", "Raw WER includes spelling/number formatting; lexical warnings are not semantic correctness. "
               "First full Piper WAV ready relative to source clip end, not measured speaker playback. "
               "Missing audio excluded from timing only. Human samples are public read speech, not live conversations. "
-              "The early route was measured on all utterances; old late recovery only on an identical 40-example subset."]
+              "The early route was measured on all utterances; old late recovery only on an identical 40-example subset. Additional lexical diagnostics normalize simple integers, and character overlap is not a semantic translation score."]
     summary = "\n".join(lines) + "\n"
     (folder / "summary.md").write_text(summary)
     print(summary, flush=True)
@@ -311,9 +377,10 @@ def aggregate(folder, corpus):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["prepare", "models", "run", "aggregate"])
+    parser.add_argument("mode", choices=["prepare", "models", "run", "aggregate", "retest", "retest-aggregate"])
     parser.add_argument("--folder", type=Path, required=True)
     parser.add_argument("--corpus", type=Path)
+    parser.add_argument("--baseline", type=Path)
     parser.add_argument("--shard", type=int, choices=range(SHARDS), default=0)
     parser.add_argument("--synthetic-only", action="store_true")
     args = parser.parse_args()
@@ -322,7 +389,9 @@ if __name__ == "__main__":
         prepare(args.folder, not args.synthetic_only)
     elif args.mode == "models":
         (args.folder / "models.json").write_text(json.dumps(download_models()))
-    elif args.mode == "run":
-        run(args.folder, args.shard, json.loads((args.folder / "models.json").read_text()))
+    elif args.mode in ("run", "retest"):
+        run(args.folder, args.shard, json.loads((args.folder / "models.json").read_text()), quiet_retest=args.mode == "retest")
+    elif args.mode == "retest-aggregate":
+        quiet_aggregate(args.folder, args.baseline, args.corpus)
     else:
         aggregate(args.folder, args.corpus)

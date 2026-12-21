@@ -28,10 +28,62 @@ MAX_BACKLOG_FRAMES = 100
 GROQ = "http://127.0.0.1:8084"
 
 
-def voiced(frame, threshold):
+def rms(frame):
     samples = struct.iter_unpack("<h", frame)
     n = len(frame) // 2
-    return n > 0 and math.sqrt(sum(x[0] ** 2 for x in samples) / n) / 32768 >= threshold
+    return math.sqrt(sum(x[0] ** 2 for x in samples) / n) / 32768 if n else 0.0
+
+
+def voiced(frame, threshold):
+    return rms(frame) >= threshold
+
+
+class QuietInput:
+    """Opt-in sensitivity plus bounded per-turn gain, calibrated on preroll.
+
+    A low percentile of recent idle frames estimates background level. The
+    threshold is frozen for the turn, so speech cannot train itself away.
+    This energy heuristic is not a neural VAD or a noise remover.
+    """
+    def __init__(self, base, enabled=False):
+        self.base = base
+        self.enabled = enabled
+        self.threshold = base
+        self.gain = 1.0
+
+    def calibrate(self, preroll):
+        if not self.enabled or not preroll:
+            return
+        values = sorted(rms(frame) for frame in preroll)
+        ambient = values[(len(values) - 1) // 5]
+        self.threshold = min(self.base, max(.0002, ambient * 3.0))
+
+    def activate(self, preroll):
+        if not self.enabled:
+            return
+        levels = sorted(rms(f) for f in preroll if voiced(f, self.threshold))
+        if levels:
+            level = levels[round(.7 * (len(levels) - 1))]
+            self.gain = min(64.0, max(1.0, .06 / max(.0002, level)))
+
+    def amplify(self, frame):
+        if not self.enabled or self.gain <= 1:
+            return frame
+        energy = rms(frame)
+        # Reduce gain quickly on louder speech; don't chase quiet gaps.
+        if energy >= self.threshold * 2:
+            desired = min(64.0, max(1.0, .06 / energy))
+            if desired < self.gain:
+                self.gain = max(desired, self.gain * .5)
+        samples = [x[0] for x in struct.iter_unpack("<h", frame)]
+        peak = max(map(abs, samples), default=0)
+        # Avoid hard clipping when a quiet speaker suddenly gets louder.
+        gain = min(self.gain, 30000 / max(1, peak))
+        return b"".join(struct.pack("<h", round(v * gain)) for v in samples)
+
+    def reset(self):
+        self.threshold = self.base
+        self.gain = 1.0
 
 
 def wav_bytes(pcm):
@@ -178,7 +230,7 @@ async def run_turn(key, source, target, factory, fallback, frames, audio, gate):
 
 
 async def handle_guarded_client(reader, writer, key, factory, fallback,
-                                *, min_confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600):
+                                *, min_confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, quiet_input=False):
     if not 300 <= hangover_ms <= 1200 or (speculate_ms and not 200 <= speculate_ms < hangover_ms):
         raise ValueError("Invalid local turn timing")
     async def emit(event):
@@ -202,6 +254,7 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
 
     async def process(source, target):
         preroll = deque(maxlen=PREROLL_FRAMES)
+        level = QuietInput(vad_threshold, quiet_input)
         task = turn_frames = audio = gate = None
         silence = voice = 0
 
@@ -209,6 +262,7 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
             if task.done():
                 await task
                 raise RuntimeError("turn ended unexpectedly")
+            frame = level.amplify(frame)
             audio.extend(frame)
             if len(audio) > MAX_TURN_BYTES:
                 raise RuntimeError("guarded turn exceeded 25 seconds; use shorter pauses")
@@ -226,14 +280,16 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     await finish()
                     await emit({"kind": "finished"})
                     return
-                speech = voiced(frame, vad_threshold)
+                speech = voiced(frame, level.threshold)
                 if task is None:
                     preroll.append(frame)
+                    level.calibrate(preroll)
                     # Count speech across the preceding 200 ms, not only a
                     # contiguous vowel: brief consonants/pauses are expected.
-                    voice = sum(len(f) for f in preroll if voiced(f, vad_threshold))
+                    voice = sum(len(f) for f in preroll if voiced(f, level.threshold))
                     if voice < MIN_VOICE_BYTES:
                         continue
+                    level.activate(preroll)
                     turn_frames = asyncio.Queue(maxsize=MAX_BACKLOG_FRAMES)
                     audio = bytearray()
                     silence = 0
@@ -249,11 +305,12 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     # A resumed utterance makes the earlier audio snapshot stale.
                     await gate.discard_candidate()
                 silence = 0 if speech else silence + len(frame)
-                if speculate_ms and silence >= speculate_ms * 32:
+                if speculate_ms and silence >= speculate_ms * 32 and not gate.speculated and not gate.committed:
                     await gate.speculate(bytes(audio), source, target, fallback)
                 if silence >= hangover_ms * 32:
                     await finish()
                     task = turn_frames = audio = gate = None
+                    level.reset()
                     voice = silence = 0
         finally:
             if task is not None:
