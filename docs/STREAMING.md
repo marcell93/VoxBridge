@@ -74,3 +74,50 @@ translation. Connection establishment separately reported. These are
 first-audio-ready measurements, not actual Slack/Teams audio delivery.
 Review synthetic translations for meaning; WER measures STT, not MT quality.
 Use short/long subset comparisons and inspect tails, not only averages.
+
+## Real funded A/B result — 2026-12-21
+
+[Successful GitHub Actions run 50919835384](https://github.com/marcell93/VoxBridge/actions/runs/50919835384)
+on commit `dc1c6ba`. The earlier funded run
+[50919235935](https://github.com/marcell93/VoxBridge/actions/runs/50919235935)
+completed nine clip timings (35–362 ms, median 140 ms) before an empty output
+stopped the harness. The corrected harness records missing results as failures,
+checkpoints every public synthetic sample, and does not retry them or count
+them as zero-latency successes.
+
+| Corpus | Provider | First audio after source clip p50/p95 | Completed | Audio ready before clip ended | STT WER | Critical STT mismatches |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 12 short | Groq Turbo | 772 / 963 ms (n=12) | 12/12 | 0/12 | 3.85% | 0 |
+| 12 short | Soniox | 155 / 341 ms (n=10) | 10/12 | 0/12 | 25.00% | 1 |
+| 2 long | Groq Turbo | 889 / 1106 ms (n=2) | 2/2 | 0/2 | 2.33% | 1 |
+| 2 long | Soniox | -8500 / -7678 ms (n=2) | 2/2 | 2/2 | 4.65% | 1 |
+| All 14 | Groq Turbo | 773 / 1106 ms (n=14) | 14/14 | 0/14 | 3.16% | 1 |
+| All 14 | Soniox | 152 / 341 ms (n=12) | 12/14 | 2/14 | 15.79% | 2 |
+
+Negative first-audio delay means **the first translated WAV was synthesized
+before the source recording ended**, not that the entire translation was
+available before then. Soniox reduced short-clip median first-audio delay
+by 79.9% versus Groq with modeled local 300 ms VAD; missing outputs are
+excluded from latency percentiles but included in completeness and WER.
+For all successful outputs, normalized spoken chunks matched the final
+MT text (12/14 Soniox and 14/14 Groq, counting failures).
+
+Review of the public synthetic transcripts found two empty Soniox turns
+(“¿Podés compartir tu pantalla?” and “Ya revisé el pull request.”), incorrect
+recognition of “servidor” as “ritmo” or “cerebro”, including one invented
+negation (“El cerebro no funciona” instead of “El servidor funciona”).
+Groq completed all turns and preserved those meanings. The numeric
+mismatch in the long corpus arises from the literal scorer comparing
+“cincuenta” with “50”; both providers correctly conveyed the number.
+Both providers also translated the regional phrase “jueves de mañana”
+as “tomorrow, Thursday” rather than “Thursday morning”; real regional
+speech and translation semantics remain requirements.
+
+**Decision:** keep Groq Turbo hybrid as the default; streaming remains
+opt-in. Soniox proves the latency architecture but fails the completeness
+and recognition quality gate. No claim of true call latency or WER on
+real human speech. Next investigate missing output, domain-language context,
+confidence/quality checks and a carefully deduplicated fallback, then
+re-test real voice, regional networks, playback/last-audio lag and
+bidirectional TTS. Automatic fallback must not replay overlapping audio or
+pretend it can detect every mistranslation.
