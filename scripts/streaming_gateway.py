@@ -15,6 +15,7 @@ import json
 import os
 import re
 import struct
+from functools import partial
 
 from websockets.asyncio.client import connect
 
@@ -50,7 +51,9 @@ class ProviderError(RuntimeError):
 class Tokens:
     """Only final tokens can be spoken; provisional tokens replace captions."""
 
-    def __init__(self):
+    def __init__(self, quality=False):
+        self.quality = quality
+        self.confidence_sum = self.confidence_weight = 0.0
         self.original = ""
         self.translation = ""
         self.pending = ""
@@ -64,6 +67,11 @@ class Tokens:
             events.append({"kind": "transcript", "text": self.original.strip()})
         if self.translation.strip():
             events.append({"kind": "translation", "text": self.translation.strip()})
+        if self.quality and (self.original.strip() or self.translation.strip()):
+            score = self.confidence_sum / self.confidence_weight if self.confidence_weight else None
+            events.append({"kind": "quality", "source_text": self.original.strip(),
+                           "target_text": self.translation.strip(), "confidence": score})
+        self.confidence_sum = self.confidence_weight = 0.0
         self.original = self.translation = self.pending = self.partial = ""
         return events
 
@@ -94,6 +102,11 @@ class Tokens:
                         events.append({"kind": "speech", "text": sentence.strip()})
             elif status in ("original", "none"):
                 self.original += text
+                confidence = token.get("confidence")
+                weight = sum(c.isalnum() for c in text)
+                if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) and 0 <= confidence <= 1:
+                    self.confidence_sum += confidence * weight
+                    self.confidence_weight += weight
             if max(len(self.original), len(self.translation), len(provisional)) > MAX_TEXT:
                 raise RuntimeError("Stream text exceeded safe buffer limit")
         if message.get("finished"):
@@ -107,10 +120,22 @@ class Tokens:
         return events
 
 
-def configuration(source, target):
+# General domain vocabulary, not expected sentences from the benchmark.
+SOFTWARE_TERMS = ["API", "backend", "frontend", "servidor", "repositorio", "deploy",
+                  "pull request", "GitHub", "base de datos", "producción", "commit",
+                  "branch", "pipeline", "release", "debug", "endpoint", "rollback",
+                  "logs", "incidencia", "pantalla", "código", "revisión"]
+SOFTWARE_TRANSLATIONS = [("servidor", "server"), ("repositorio", "repository"),
+                         ("producción", "production"), ("base de datos", "database"),
+                         ("despliegue", "deployment"), ("incidencia", "incident")]
+
+
+def configuration(source, target, *, profile="baseline", context="general", endpoint_ms=800):
     if (source, target) not in (("es", "en"), ("en", "es")):
         raise ValueError("Only es/en directions are currently supported")
-    return {
+    if profile not in ("baseline", "tuned") or context not in ("general", "software") or not 500 <= endpoint_ms <= 3000:
+        raise ValueError("Invalid Soniox streaming profile")
+    config = {
         "model": "stt-rt-v6",
         "audio_format": "pcm_s16le",
         "sample_rate": 16000, "num_channels": 1,
@@ -119,11 +144,23 @@ def configuration(source, target):
         "max_endpoint_delay_ms": 500,
         "translation": {"type": "one_way", "target_language": target},
     }
+    if profile == "tuned":
+        config.update(language_hints_strict=True, max_endpoint_delay_ms=endpoint_ms)
+        config["context"] = {
+            "general": [{"key": "topic", "value": "live workplace conversation"},
+                        {"key": "Spanish dialect", "value": "Latin American and Rioplatense Spanish"}]
+        }
+        if context == "software":
+            config["context"]["general"].append({"key": "domain", "value": "software engineering and IT"})
+            config["context"]["terms"] = SOFTWARE_TERMS
+            pairs = SOFTWARE_TRANSLATIONS if source == "es" else [(b, a) for a, b in SOFTWARE_TRANSLATIONS]
+            config["context"]["translation_terms"] = [{"source": a, "target": b} for a, b in pairs]
+    return config
 
 
 @asynccontextmanager
-async def soniox_session(key, source, target):
-    config = configuration(source, target)
+async def soniox_session(key, source, target, *, profile="baseline", context="general", endpoint_ms=800):
+    config = configuration(source, target, profile=profile, context=context, endpoint_ms=endpoint_ms)
     async with connect(URL, additional_headers={"Authorization": f"Bearer {key}"},
                        open_timeout=8, close_timeout=1, max_size=256 * 1024,
                        max_queue=8, compression=None) as socket:
@@ -131,8 +168,8 @@ async def soniox_session(key, source, target):
         yield socket
 
 
-async def receive_events(socket, emit):
-    tokens = Tokens()
+async def receive_events(socket, emit, *, quality=False):
+    tokens = Tokens(quality=quality)
     async for raw in socket:
         for event in tokens.ingest(json.loads(raw)):
             await emit(event)
@@ -141,7 +178,7 @@ async def receive_events(socket, emit):
     raise RuntimeError("Soniox closed before finishing")
 
 
-async def handle_client(reader, writer, key, session_factory=soniox_session):
+async def handle_client(reader, writer, key, session_factory=soniox_session, *, quality=False):
     async def emit(event):
         writer.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
         await asyncio.wait_for(writer.drain(), 2)
@@ -166,7 +203,7 @@ async def handle_client(reader, writer, key, session_factory=soniox_session):
         async with session_factory(key, source, target) as socket:
             await emit({"kind": "ready"})
             sending = asyncio.create_task(upload(socket))
-            receiving = asyncio.create_task(receive_events(socket, emit))
+            receiving = asyncio.create_task(receive_events(socket, emit, quality=quality))
             tasks = [sending, receiving]
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -199,7 +236,7 @@ async def handle_client(reader, writer, key, session_factory=soniox_session):
             pass
 
 
-async def serve(key, port):
+async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, fallback=False, confidence=.70, vad_threshold=.012):
     # At most two simultaneous directions; don't queue additional cloud streams.
     active = 0
 
@@ -211,7 +248,13 @@ async def serve(key, port):
             return
         active += 1
         try:
-            await handle_client(reader, writer, key)
+            factory = partial(soniox_session, profile=profile, context=context, endpoint_ms=endpoint_ms)
+            if fallback:
+                from streaming_guard import handle_guarded_client, groq_fallback
+                await handle_guarded_client(reader, writer, key, factory, groq_fallback,
+                                            min_confidence=confidence, vad_threshold=vad_threshold)
+            else:
+                await handle_client(reader, writer, key, factory, quality=True)
         finally:
             active -= 1
 
@@ -225,14 +268,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-cloud", action="store_true")
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--profile", choices=["baseline", "tuned"], default="tuned")
+    parser.add_argument("--context", choices=["general", "software"], default="general")
+    parser.add_argument("--endpoint-ms", type=int, default=800)
+    parser.add_argument("--fallback-groq", action="store_true",
+                        help="Opt in to per-turn quality checks and local Groq gateway fallback")
+    parser.add_argument("--min-confidence", type=float, default=.70)
+    parser.add_argument("--vad-threshold", type=float, default=.012)
     args = parser.parse_args()
     if not args.allow_cloud:
         parser.error("Explicit --allow-cloud is required")
     key = os.environ.get("SONIOX_API_KEY", "").strip()
     if not key:
         parser.error("Set SONIOX_API_KEY in the environment")
+    if not 500 <= args.endpoint_ms <= 3000 or not 0 <= args.min_confidence <= 1 or not 0 < args.vad_threshold < 1:
+        parser.error("Invalid endpoint delay, confidence or VAD threshold")
     try:
-        asyncio.run(serve(key, args.port))
+        asyncio.run(serve(key, args.port, args.profile, args.context, args.endpoint_ms,
+                          args.fallback_groq, args.min_confidence, args.vad_threshold))
     except KeyboardInterrupt:
         pass
 

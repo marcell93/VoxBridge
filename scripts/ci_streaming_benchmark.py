@@ -76,6 +76,8 @@ async def stream_clip(port, clip, client):
         speech = asyncio.Queue(maxsize=16)
         transcript, translation, spoken = [], [], []
         last_partial = ""
+        fallback_requests, warnings, confidences = [], [], []
+        playout_end = 0.0
         first_text = first_audio = None
         forced_finish_ms = None
 
@@ -105,7 +107,13 @@ async def stream_clip(port, clip, client):
                 if kind == "finished":
                     await speech.put(None)
                     return
-                if kind == "partial":
+                if kind == "fallback":
+                    fallback_requests.append(event.get("text", "fallback"))
+                elif kind == "warning":
+                    warnings.append(event.get("text", "warning"))
+                elif kind == "quality":
+                    confidences.append(event.get("confidence"))
+                elif kind == "partial":
                     last_partial = event["text"]
                 elif kind == "transcript":
                     transcript.append(event["text"])
@@ -117,14 +125,16 @@ async def stream_clip(port, clip, client):
                     speech.put_nowait(event["text"])
 
         async def tts():
-            nonlocal first_audio
+            nonlocal first_audio, playout_end
             while (text := await speech.get()) is not None:
                 response = await client.post(bench.TTS, json={"text": text, "language": "en"})
                 response.raise_for_status()
-                bench.duration_ms(response.content)
+                duration = bench.duration_ms(response.content)
                 spoken.append(text)
+                ready = ms(start)
+                playout_end = max(playout_end, ready) + duration
                 if first_audio is None:
-                    first_audio = ms(start)
+                    first_audio = ready
 
         tasks = [asyncio.create_task(coro()) for coro in (upload, read, tts)]
         try:
@@ -138,8 +148,12 @@ async def stream_clip(port, clip, client):
         # still abort without retries.
         missing = [name for name, value in (("transcript", transcript),
                    ("translation", translation), ("tts", spoken)) if not value]
+        if warnings:
+            missing.append("warning")
         return {
             "missing": missing, "last_partial": last_partial,
+            "fallback_requests": fallback_requests, "warnings": warnings, "confidences": confidences,
+            "ideal_playout_end_after_clip_ms": None if first_audio is None else playout_end - clip.duration_ms,
             "text": " ".join(transcript), "translation": " ".join(translation),
             "spoken": " ".join(spoken), "connection_ms": connection_ms,
             "first_stable_text_ms": first_text, "first_audio_ms": first_audio,
@@ -162,7 +176,7 @@ def report_row(provider, index, row):
     delay = row["audio_after_clip_ms"]
     formatted = "unavailable" if delay is None else f"{delay:.0f} ms"
     print(f"{provider} {index}: first audio vs clip end {formatted}; "
-          + json.dumps({k: row.get(k) for k in ("text", "translation", "spoken", "missing", "last_partial")},
+          + json.dumps({k: row.get(k) for k in ("text", "translation", "spoken", "missing", "last_partial", "fallback_requests", "warnings", "confidences")},
                        ensure_ascii=False), flush=True)
 
 

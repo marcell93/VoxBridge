@@ -1,0 +1,255 @@
+"""Opt-in turn-aware fallback for live Soniox; all captured audio stays in RAM.
+
+The guard opens one streaming provider session per local speech turn and
+releases provider-confirmed endpoints only if their STT confidence is adequate.
+A whole-turn Groq fallback is allowed only before ANY speech has been emitted.
+This intentionally trades some endpoint latency for reliability. No retries.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+import io
+import json
+import math
+import struct
+import wave
+
+import httpx
+
+from streaming_gateway import MAX_FRAME, ProviderError, receive_events
+
+FRAME_BYTES = 640  # 20 ms PCM16 mono
+PREROLL_FRAMES = 10  # 200 ms
+HANGOVER_BYTES = 600 * 32
+MIN_VOICE_BYTES = 100 * 32
+MAX_TURN_BYTES = 25 * 32000
+MAX_BACKLOG_FRAMES = 100
+GROQ = "http://127.0.0.1:8084"
+
+
+def voiced(frame, threshold):
+    samples = struct.iter_unpack("<h", frame)
+    n = len(frame) // 2
+    return n > 0 and math.sqrt(sum(x[0] ** 2 for x in samples) / n) / 32768 >= threshold
+
+
+def wav_bytes(pcm):
+    with io.BytesIO() as buf:
+        with wave.open(buf, "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(16000)
+            f.writeframes(pcm)
+        return buf.getvalue()
+
+
+async def groq_fallback(pcm, source, target):
+    """Use the already opt-in local Groq gateway, never a user-supplied URL."""
+    async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as client:
+        resp = await client.post(GROQ + "/v1/audio/transcriptions",
+                                 files={"file": ("turn.wav", wav_bytes(pcm), "audio/wav")},
+                                 data={"language": source, "response_format": "json"})
+        text = resp.raise_for_status().json()["text"].strip()
+        if not text:
+            raise RuntimeError("Groq returned empty transcript")
+        resp = await client.post(GROQ + "/v1/chat/completions", json={"messages": [
+            {"role": "system", "content": f"Translate from {source} into {target}."},
+            {"role": "user", "content": text}]})
+        translated = resp.raise_for_status().json()["choices"][0]["message"]["content"].strip()
+        if not translated:
+            raise RuntimeError("Groq returned empty translation")
+        return text, translated
+
+
+class QualityGate:
+    """Only forward complete, sufficiently confident endpoints. Once any
+    speech event has been committed, whole-turn replay is permanently barred.
+    Confidence is an estimate, not semantic verification.
+    """
+
+    def __init__(self, emit, threshold):
+        self.emit = emit
+        self.threshold = threshold
+        self.committed = False
+        self.rejected = False
+        self.reasons = []
+
+    async def event(self, event):
+        kind = event["kind"]
+        if kind == "partial":
+            await self.emit(event)
+        if kind != "quality":
+            return  # suppressed until final transcript + translation are paired
+        source = event["source_text"]
+        target = event["target_text"]
+        confidence = event["confidence"]
+        await self.emit({"kind": "quality", "confidence": confidence})
+        reason = None
+        if not source or not target:
+            reason = "incomplete endpoint"
+        elif confidence is None or confidence < self.threshold:
+            reason = "low or missing confidence"
+        if reason:
+            self.rejected = True
+            self.reasons.append(reason)
+        if self.rejected:
+            # If earlier audio was committed, never replay the full turn.
+            return
+        await self.emit({"kind": "transcript", "text": source})
+        await self.emit({"kind": "translation", "text": target})
+        self.committed = True  # set before awaiting publication
+        await self.emit({"kind": "speech", "text": target})
+
+    async def finish(self, pcm, source, target, fallback):
+        if self.committed:
+            if self.rejected:
+                await self.emit({"kind": "warning", "text": "Uncertain tail omitted; earlier audio already sent"})
+            return
+        if not self.reasons:
+            self.reasons.append("no final translation")
+        await self.emit({"kind": "fallback", "text": self.reasons[0]})
+        try:
+            text, translation = await asyncio.wait_for(fallback(pcm, source, target), 4)
+            if not text.strip() or not translation.strip():
+                raise RuntimeError("empty fallback")
+        except Exception:
+            await self.emit({"kind": "warning", "text": "Groq recovery failed; check local cloud gateway"})
+            return
+        await self.emit({"kind": "transcript", "text": text})
+        await self.emit({"kind": "translation", "text": translation})
+        self.committed = True
+        await self.emit({"kind": "speech", "text": translation})
+
+
+async def run_turn(key, source, target, factory, fallback, emit, frames, audio, confidence):
+    gate = QualityGate(emit, confidence)
+
+    async def upload(socket):
+        while True:
+            frame = await frames.get()
+            if frame is None:
+                await asyncio.wait_for(socket.send(""), 2)
+                return
+            await asyncio.wait_for(socket.send(frame), 2)
+
+    async with factory(key, source, target) as socket:
+        send = asyncio.create_task(upload(socket))
+        receive = asyncio.create_task(receive_events(socket, gate.event, quality=True))
+        try:
+            done, _ = await asyncio.wait([send, receive], return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if receive in done and send not in done:
+                raise RuntimeError("Soniox finished before local turn ended")
+            await asyncio.wait_for(receive, 5)
+        finally:
+            for task in (send, receive):
+                task.cancel()
+            await asyncio.gather(send, receive, return_exceptions=True)
+    # PCM is complete at this point. No audio is written to disk.
+    await gate.finish(bytes(audio), source, target, fallback)
+
+
+async def handle_guarded_client(reader, writer, key, factory, fallback,
+                                *, min_confidence=.70, vad_threshold=.012):
+    async def emit(event):
+        writer.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+        await asyncio.wait_for(writer.drain(), 2)
+
+    incoming = asyncio.Queue(maxsize=MAX_BACKLOG_FRAMES)
+
+    async def read_frames():
+        while True:
+            header = await asyncio.wait_for(reader.readexactly(4), 8)
+            size, = struct.unpack("<I", header)
+            if size > MAX_FRAME or size % 2:
+                raise ValueError("invalid frame")
+            if not size:
+                await asyncio.wait_for(incoming.put(None), 2)
+                return
+            data = await asyncio.wait_for(reader.readexactly(size), 2)
+            for i in range(0, size, FRAME_BYTES):
+                await asyncio.wait_for(incoming.put(data[i:i + FRAME_BYTES]), 2)
+
+    async def process(source, target):
+        preroll = deque(maxlen=PREROLL_FRAMES)
+        task = turn_frames = audio = None
+        silence = voice = 0
+
+        async def push(frame):
+            if task.done():
+                await task
+                raise RuntimeError("turn ended unexpectedly")
+            audio.extend(frame)
+            if len(audio) > MAX_TURN_BYTES:
+                raise RuntimeError("guarded turn exceeded 25 seconds; use shorter pauses")
+            await asyncio.wait_for(turn_frames.put(frame), 2)
+
+        async def finish():
+            if task is not None:
+                await asyncio.wait_for(turn_frames.put(None), 2)
+                await task
+
+        try:
+            while True:
+                frame = await incoming.get()
+                if frame is None:
+                    await finish()
+                    await emit({"kind": "finished"})
+                    return
+                speech = voiced(frame, vad_threshold)
+                if task is None:
+                    preroll.append(frame)
+                    # Count speech across the preceding 200 ms, not only a
+                    # contiguous vowel: brief consonants/pauses are expected.
+                    voice = sum(len(f) for f in preroll if voiced(f, vad_threshold))
+                    if voice < MIN_VOICE_BYTES:
+                        continue
+                    turn_frames = asyncio.Queue(maxsize=MAX_BACKLOG_FRAMES)
+                    audio = bytearray()
+                    silence = 0
+                    task = asyncio.create_task(run_turn(key, source, target, factory,
+                                                        fallback, emit, turn_frames, audio,
+                                                        min_confidence))
+                    for first in preroll:
+                        await push(first)
+                    preroll.clear()
+                    continue
+                await push(frame)
+                silence = 0 if speech else silence + len(frame)
+                if silence >= HANGOVER_BYTES:
+                    await finish()
+                    task = turn_frames = audio = None
+                    voice = silence = 0
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    tasks = []
+    try:
+        hello = json.loads(await asyncio.wait_for(reader.readline(), 3))
+        source, target = hello["source"], hello["target"]
+        if (source, target) not in (("es", "en"), ("en", "es")):
+            raise ValueError("unsupported languages")
+        await emit({"kind": "ready"})
+        tasks = [asyncio.create_task(read_frames()), asyncio.create_task(process(source, target))]
+        await asyncio.gather(*tasks)
+    except (asyncio.IncompleteReadError, ConnectionError):
+        pass
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, ProviderError) else f"Guarded stream failed ({type(exc).__name__})"
+        try:
+            await emit({"kind": "error", "text": detail})
+        except Exception:
+            pass
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except ConnectionError:
+            pass

@@ -121,3 +121,66 @@ confidence/quality checks and a carefully deduplicated fallback, then
 re-test real voice, regional networks, playback/last-audio lag and
 bidirectional TTS. Automatic fallback must not replay overlapping audio or
 pretend it can detect every mistranslation.
+
+## Quality optimization and guarded Groq recovery (experimental)
+
+Two independently selectable options:
+
+* `--profile tuned` biases the known source language more strongly, uses
+  a more conservative 800 ms maximum endpoint delay (override with
+  `--endpoint-ms 500..3000`), and generic workplace/Rioplatense context.
+  Select `--context software` for a broad IT glossary; do not force a
+  software glossary on unrelated conversations. This is a provider hint,
+  not rewriting or replacing words in transcripts. `--profile baseline`
+  retains the previous Soniox settings for comparisons.
+* `--fallback-groq` explicitly opts into bounded local turn detection
+  (200 ms preroll, 100 ms voice in that window, 600 ms pause, configurable
+  RMS threshold default .012), a Soniox connection per local turn, and
+  a confidence gate for final endpoints. Source-token confidence is
+  weighted by alphanumeric character count. The default .70 threshold
+  is experimental and configurable (`--min-confidence`). Provisional
+  tokens remain captions. Accepted endpoints can play before the local
+  turn ends; no speech is emitted on an uncertain endpoint.
+
+Start the existing Groq gateway **separately** with GROQ_API_KEY and explicit
+cloud opt-in, as well as Piper. Then start the Soniox gateway with its key:
+
+```powershell
+python scripts/cloud_http_server.py --allow-cloud --stt groq
+# separate terminal:
+python scripts/streaming_gateway.py --allow-cloud --profile tuned --context software --fallback-groq
+```
+
+The guard retains at most 25 seconds of PCM in RAM per turn (no disk writes).
+If there is no valid translation or the gate rejects the first endpoint,
+it may transcribe and translate the complete local turn using the local
+Groq gateway on 127.0.0.1:8084. There is at most one fallback per local turn,
+a four-second deadline, and no automatic retry. If ANY translated speech
+was already emitted, the guard never replays the whole turn; it warns and
+omits the uncertain tail instead. This makes deduplication conservative:
+high-confidence semantic errors are still possible and warnings are
+incomplete outputs, not successes. A provider/network error stops the
+stream; recovery is not automatic failover for infrastructure failures.
+Client disconnect (mute/stop) cancels both active turns and pending recovery.
+The local energy gate can miss very quiet speech/noise, and live backlogs
+are bounded; test on actual microphones before promotion.
+
+`STREAM FALLBACK` / `STREAM WARNING` appear in the Rust live event feed.
+The regular streaming profile and measured default Groq hybrid remain
+separate. Guarded mode makes an additional cloud provider receive the
+captured turn when fallback is triggered; this is explicit, never hidden.
+Scope: ES→EN sample config and live experiments, both language directions
+implemented, bilingual TTS and human speech validation still pending.
+
+### Quality experiment
+
+Owner-only label `run-streaming-quality` launches a bounded paid comparison
+between continuous tuned Soniox and the turn-aware guarded mode using the
+same tuned context. Same 14 synthetic clips, plus four held-out phrases
+generated at varied rates with eSpeak es/es-419 (not human recordings).
+Each mode has one separate warm-up and one measured pass. A clean local
+Piper model is shared. Metrics include p50/p95 first WAV ready, completeness,
+critical STT errors, fallback attempts, omitted-tail warnings,
+before-source-end audio, and an **ideal** sequential playback-end estimate
+from synthesized WAV durations. No paid test on normal pushes.
+Thresholds are hypotheses to measure, not accuracy guarantees.

@@ -1,0 +1,169 @@
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import struct
+import sys
+from pathlib import Path
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from streaming_gateway import Tokens, configuration
+from streaming_guard import QualityGate, handle_guarded_client, wav_bytes, voiced
+
+
+def final(text, status, confidence=.95):
+    return {"text": text, "translation_status": status, "confidence": confidence, "is_final": True}
+
+
+def quality(source, target, confidence):
+    return {"kind": "quality", "source_text": source, "target_text": target, "confidence": confidence}
+
+
+class QualityTests(unittest.TestCase):
+    def test_tuned_profiles_are_bounded_and_reversible(self):
+        baseline = configuration("es", "en")
+        self.assertNotIn("context", baseline)
+        tuned = configuration("es", "en", profile="tuned", context="software")
+        self.assertTrue(tuned["language_hints_strict"])
+        self.assertEqual(tuned["max_endpoint_delay_ms"], 800)
+        self.assertIn("servidor", tuned["context"]["terms"])
+        inbound = configuration("en", "es", profile="tuned", context="software")
+        self.assertIn({"source": "server", "target": "servidor"}, inbound["context"]["translation_terms"])
+        with self.assertRaises(ValueError):
+            configuration("es", "en", profile="tuned", endpoint_ms=1)
+
+    def test_confidence_excludes_provisional_translation_and_punctuation(self):
+        tokens = Tokens(quality=True)
+        result = tokens.ingest({"tokens": [
+            {"text": "guess", "confidence": .01, "is_final": False},
+            final("hola", "original", .9), final(".", "original", .01),
+            final("you", "translation", .01), final("<end>", "none")]})
+        event = next(e for e in result if e["kind"] == "quality")
+        self.assertAlmostEqual(event["confidence"], .9)
+        self.assertEqual(event["source_text"], "hola.")
+        self.assertEqual(event["target_text"], "you")
+        self.assertEqual(tokens.ingest({"finished": True}), [{"kind": "finished"}])
+
+    def test_pcm_voice_and_wav(self):
+        tone = struct.pack("<h", 3000) * 320
+        self.assertTrue(voiced(tone, .012))
+        self.assertFalse(voiced(bytes(640), .012))
+        self.assertTrue(wav_bytes(tone).startswith(b"RIFF"))
+
+
+class GuardTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.events = []
+        self.calls = []
+
+    async def emit(self, event):
+        self.events.append(event)
+
+    async def fallback(self, audio, source, target):
+        self.calls.append((audio, source, target))
+        return "Hola.", "Hello."
+
+    async def test_good_endpoint_no_fallback(self):
+        g = QualityGate(self.emit, .7)
+        await g.event(quality("Adiós.", "Goodbye.", .98))
+        await g.finish(b"audio", "es", "en", self.fallback)
+        self.assertEqual(self.calls, [])
+        self.assertEqual([e["text"] for e in self.events if e["kind"] == "speech"], ["Goodbye."])
+
+    async def test_missing_and_low_confidence_use_one_fallback(self):
+        for event in (None, quality("ruido", "noise", .4)):
+            self.events.clear()
+            self.calls.clear()
+            g = QualityGate(self.emit, .7)
+            if event:
+                await g.event(event)
+            await g.finish(b"audio", "es", "en", self.fallback)
+            self.assertEqual(self.calls, [(b"audio", "es", "en")])
+            self.assertEqual([e["text"] for e in self.events if e["kind"] == "speech"], ["Hello."])
+
+    async def test_never_replay_after_speech_issued(self):
+        g = QualityGate(self.emit, .7)
+        await g.event(quality("Primero.", "First.", .95))
+        await g.event(quality("quizá", "bad", .2))
+        await g.event(quality("segundo", "second", .98))
+        await g.finish(b"audio", "es", "en", self.fallback)
+        self.assertEqual(self.calls, [])
+        self.assertEqual([e["text"] for e in self.events if e["kind"] == "speech"], ["First."])
+        self.assertTrue(any(e["kind"] == "warning" for e in self.events))
+
+    async def test_no_confidence_no_speech_before_recovery(self):
+        g = QualityGate(self.emit, .7)
+        await g.event(quality("hola", "hi", None))
+        self.assertFalse(g.committed)
+        await g.finish(b"audio", "es", "en", self.fallback)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_fallback_error_is_visible_not_retried(self):
+        async def fail(*args):
+            self.calls.append(args)
+            raise RuntimeError("provider secret not in message")
+        g = QualityGate(self.emit, .7)
+        await g.finish(b"audio", "es", "en", fail)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(any(e["kind"] == "warning" for e in self.events))
+        self.assertFalse(any(e["kind"] == "speech" for e in self.events))
+        self.assertNotIn("provider secret", json.dumps(self.events))
+
+
+class EmptySocket:
+    def __init__(self):
+        self.frames = []
+        self.events = asyncio.Queue()
+
+    async def send(self, frame):
+        self.frames.append(frame)
+        if frame == "":
+            await self.events.put(json.dumps({"finished": True, "tokens": []}))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self.events.get()
+
+
+class TransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_silent_provider_recovers_live_turn_without_eof(self):
+        sockets, calls = [], []
+        @asynccontextmanager
+        async def factory(*_):
+            socket = EmptySocket()
+            sockets.append(socket)
+            yield socket
+
+        async def fallback(pcm, source, target):
+            calls.append((pcm, source, target))
+            return "Hola", "Hello"
+
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback)
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            writer.write(b'{"source":"es","target":"en"}\n')
+            await writer.drain()
+            self.assertEqual(json.loads(await reader.readline())["kind"], "ready")
+            # Valid voice, 600 ms silence, no global EOF yet.
+            tone = struct.pack("<h", 3000) * 320
+            frames = [tone] * 10 + [bytes(640)] * 31
+            writer.write(b"".join(struct.pack("<I", len(frame)) + frame for frame in frames))
+            await writer.drain()
+            events = []
+            while not events or events[-1]["kind"] != "speech":
+                events.append(json.loads(await asyncio.wait_for(reader.readline(), 2)))
+            self.assertEqual(events[-1]["text"], "Hello")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sockets[0].frames[0], tone)
+            self.assertEqual(sockets[0].frames[-1], "")
+            self.assertTrue(calls[0][0].startswith(tone))
+            writer.write(struct.pack("<I", 0))
+            await writer.drain()
+            self.assertEqual(json.loads(await reader.readline())["kind"], "finished")
+            writer.close()
+            await writer.wait_closed()

@@ -222,6 +222,19 @@ async fn run_stream(
                         .try_send(text)
                         .context("TTS fell behind the live stream")?;
                 }
+                "fallback" | "warning" => {
+                    let _ = events.send(PipelineEvent::Stage {
+                        direction,
+                        stage: if event.kind == "fallback" {
+                            "STREAM FALLBACK"
+                        } else {
+                            "STREAM WARNING"
+                        }
+                        .into(),
+                        detail: text,
+                        elapsed_ms: began.elapsed().as_millis(),
+                    });
+                }
                 "error" => bail!("provider stream failed (check Soniox key, quota or gateway)"),
                 "finished" => bail!("provider stream ended unexpectedly"),
                 _ => {}

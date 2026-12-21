@@ -1,0 +1,61 @@
+name: Explicit Soniox quality and fallback benchmark
+
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voxbridge-streaming-quality
+  cancel-in-progress: false
+
+jobs:
+  speech:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'run-streaming-quality' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.base.ref == 'main' &&
+       github.event.sender.login == github.repository_owner) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BENCH_DIR: ${{ github.workspace }}/bench-local/streaming-quality-ci
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightweight CPU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y espeak-ng ffmpeg
+          python -m pip install "huggingface-hub==0.36.2" "piper-tts==1.9.2" "websockets==16.0" numpy fastapi uvicorn python-multipart httpx
+      - name: Prepare synthetic corpus and Piper voice (without secrets)
+        run: python scripts/ci_streaming_quality.py prepare --folder "$BENCH_DIR"
+      - name: Tuned Soniox vs guarded fallback (explicit paid usage)
+        env:
+          SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: python scripts/ci_streaming_quality.py run --folder "$BENCH_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: streaming-quality-results
+          path: |
+            ${{ env.BENCH_DIR }}/tuned.json
+            ${{ env.BENCH_DIR }}/guarded.json
+            ${{ env.BENCH_DIR }}/quality-comparison.json
+            ${{ env.BENCH_DIR }}/quality-summary.md
+          if-no-files-found: warn
