@@ -24,14 +24,16 @@ MODEL = os.environ.get(
 
 app = FastAPI(title="VoxBridge Piper TTS")
 _load_lock = Lock()
-_voice = None
-_sample_rate = 22050
+_voices = {}
+MODELS = {"en": MODEL}
+if os.environ.get("VOXBRIDGE_PIPER_MODEL_ES"):
+    MODELS["es"] = os.environ["VOXBRIDGE_PIPER_MODEL_ES"]
 
 
-def get_voice():
-    global _voice, _sample_rate
+def get_voice(language="en"):
+    model = MODELS.get(language, MODEL)
     with _load_lock:
-        if _voice is None:
+        if model not in _voices:
             import onnxruntime as ort
 
             ort.disable_telemetry_events()
@@ -40,12 +42,12 @@ def get_voice():
             except ImportError:
                 from piper import PiperVoice
 
-            print(f"Loading Piper voice: {MODEL}")
-            voice = PiperVoice.load(MODEL)
-            _sample_rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))
-            _voice = voice
-            print(f"Piper ready @ {_sample_rate} Hz")
-    return _voice
+            print(f"Loading Piper voice: {model}")
+            voice = PiperVoice.load(model)
+            rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))
+            _voices[model] = (voice, rate)
+            print(f"Piper ready @ {rate} Hz")
+    return _voices[model]
 
 
 class TtsRequest(BaseModel):
@@ -55,8 +57,10 @@ class TtsRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    get_voice()
-    return {"ok": True, "model": MODEL, "sample_rate": _sample_rate}
+    _, rate = get_voice()
+    for lang in MODELS:
+        get_voice(lang)
+    return {"ok": True, "model": MODEL, "sample_rate": rate, "languages": sorted(MODELS)}
 
 
 @app.post("/v1/tts")
@@ -65,14 +69,14 @@ def tts(req: TtsRequest):
     if not text:
         return Response(content=b"", media_type="application/octet-stream")
 
-    voice = get_voice()
+    voice, sample_rate = get_voice(req.language)
     buf = io.BytesIO()
     # piper-tts: synthesize returns audio chunks or write to wav
     try:
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
-            wf.setframerate(_sample_rate)
+            wf.setframerate(sample_rate)
             # Newer piper-tts API
             if hasattr(voice, "synthesize"):
                 for chunk in voice.synthesize(text):
@@ -89,7 +93,7 @@ def tts(req: TtsRequest):
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
-            wf.setframerate(_sample_rate)
+            wf.setframerate(sample_rate)
             voice.synthesize_wav(text, wf)
 
     raw = buf.getvalue()

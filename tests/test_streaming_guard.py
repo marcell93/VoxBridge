@@ -260,3 +260,37 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, [1, 2])
             writer.close()
             await writer.wait_closed()
+
+
+class SpeculationTests(GuardTests):
+    async def test_early_candidate_reused_before_late_fallback(self):
+        g = QualityGate(self.emit, .7)
+        await g.speculate(b"snapshot", "es", "en", self.fallback)
+        await g.finish(b"snapshot plus silence", "es", "en", self.fallback)
+        self.assertEqual(self.calls, [(b"snapshot", "es", "en")])
+        self.assertEqual(sum(e["kind"] == "speech" for e in self.events), 1)
+
+    async def test_resumed_voice_invalidates_snapshot(self):
+        g = QualityGate(self.emit, .7)
+        await g.speculate(b"partial", "es", "en", self.fallback)
+        await asyncio.sleep(0)
+        await g.discard_candidate()
+        await g.speculate(b"new prefix", "es", "en", self.fallback)
+        await g.finish(b"full turn", "es", "en", self.fallback)
+        self.assertEqual(self.calls[-1][0], b"full turn")
+        self.assertEqual(sum(e["kind"] == "speculation" for e in self.events), 1)
+
+    async def test_healthy_endpoint_cancels_backup_no_double_speech(self):
+        g = QualityGate(self.emit, .7)
+        await g.speculate(b"snapshot", "es", "en", self.fallback)
+        await g.event(quality("Adiós", "Goodbye", .99))
+        await g.finish(b"complete", "es", "en", self.fallback)
+        self.assertIsNone(g.candidate)
+        self.assertEqual([e["text"] for e in self.events if e["kind"] == "speech"], ["Goodbye"])
+
+    async def test_partial_prevents_unnecessary_speculation(self):
+        g = QualityGate(self.emit, .7)
+        await g.event({"kind": "partial", "text": "Hola"})
+        await g.speculate(b"snapshot", "es", "en", self.fallback)
+        self.assertFalse(g.speculated)
+        self.assertIsNone(g.candidate)

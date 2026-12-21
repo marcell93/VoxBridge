@@ -44,7 +44,7 @@ class CpuServicesTests(unittest.TestCase):
 
         package.PiperVoice.load.side_effect = load
         with patch.dict(sys.modules, onnxruntime=runtime, piper_tts=package), \
-                patch.multiple(piper, _voice=None, _sample_rate=22050):
+                patch.multiple(piper, _voices={}, MODELS={"en": "english.onnx"}):
             self.assertIs(piper.get_voice(), piper.get_voice())
             self.assertEqual(piper.health()["sample_rate"], 24000)
             package.PiperVoice.load.assert_called_once()

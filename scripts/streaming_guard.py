@@ -44,22 +44,26 @@ def wav_bytes(pcm):
         return buf.getvalue()
 
 
+async def pooled_groq_fallback(client, pcm, source, target):
+    """Use the fixed loopback service with a reusable HTTP connection."""
+    resp = await client.post(GROQ + "/v1/audio/transcriptions",
+                             files={"file": ("turn.wav", wav_bytes(pcm), "audio/wav")},
+                             data={"language": source, "response_format": "json"})
+    text = resp.raise_for_status().json()["text"].strip()
+    if not text:
+        raise RuntimeError("Groq returned empty transcript")
+    resp = await client.post(GROQ + "/v1/chat/completions", json={"messages": [
+        {"role": "system", "content": f"Translate from {source} into {target}."},
+        {"role": "user", "content": text}]})
+    translated = resp.raise_for_status().json()["choices"][0]["message"]["content"].strip()
+    if not translated:
+        raise RuntimeError("Groq returned empty translation")
+    return text, translated
+
+
 async def groq_fallback(pcm, source, target):
-    """Use the already opt-in local Groq gateway, never a user-supplied URL."""
     async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as client:
-        resp = await client.post(GROQ + "/v1/audio/transcriptions",
-                                 files={"file": ("turn.wav", wav_bytes(pcm), "audio/wav")},
-                                 data={"language": source, "response_format": "json"})
-        text = resp.raise_for_status().json()["text"].strip()
-        if not text:
-            raise RuntimeError("Groq returned empty transcript")
-        resp = await client.post(GROQ + "/v1/chat/completions", json={"messages": [
-            {"role": "system", "content": f"Translate from {source} into {target}."},
-            {"role": "user", "content": text}]})
-        translated = resp.raise_for_status().json()["choices"][0]["message"]["content"].strip()
-        if not translated:
-            raise RuntimeError("Groq returned empty translation")
-        return text, translated
+        return await pooled_groq_fallback(client, pcm, source, target)
 
 
 class QualityGate:
@@ -74,10 +78,28 @@ class QualityGate:
         self.committed = False
         self.rejected = False
         self.reasons = []
+        self.seen_partial = False
+        self.speculated = False
+        self.candidate = None
+
+    async def speculate(self, pcm, source, target, fallback):
+        if self.speculated or self.committed or (self.seen_partial and not self.rejected):
+            return
+        self.speculated = True
+        await self.emit({"kind": "speculation", "text": "Early Groq recovery started"})
+        if not self.committed:
+            self.candidate = asyncio.create_task(asyncio.wait_for(fallback(pcm, source, target), 4))
+
+    async def discard_candidate(self):
+        if self.candidate is not None:
+            task, self.candidate = self.candidate, None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def event(self, event):
         kind = event["kind"]
         if kind == "partial":
+            self.seen_partial = True
             await self.emit(event)
         if kind != "quality":
             return  # suppressed until final transcript + translation are paired
@@ -99,6 +121,7 @@ class QualityGate:
         await self.emit({"kind": "transcript", "text": source})
         await self.emit({"kind": "translation", "text": target})
         self.committed = True  # set before awaiting publication
+        await self.discard_candidate()
         await self.emit({"kind": "speech", "text": target})
 
     async def finish(self, pcm, source, target, fallback):
@@ -110,7 +133,11 @@ class QualityGate:
             self.reasons.append("no final translation")
         await self.emit({"kind": "fallback", "text": self.reasons[0]})
         try:
-            text, translation = await asyncio.wait_for(fallback(pcm, source, target), 4)
+            if self.candidate is not None:
+                candidate, self.candidate = self.candidate, None
+                text, translation = await candidate
+            else:
+                text, translation = await asyncio.wait_for(fallback(pcm, source, target), 4)
             if not text.strip() or not translation.strip():
                 raise RuntimeError("empty fallback")
         except Exception:
@@ -122,8 +149,7 @@ class QualityGate:
         await self.emit({"kind": "speech", "text": translation})
 
 
-async def run_turn(key, source, target, factory, fallback, emit, frames, audio, confidence):
-    gate = QualityGate(emit, confidence)
+async def run_turn(key, source, target, factory, fallback, frames, audio, gate):
 
     async def upload(socket):
         while True:
@@ -152,7 +178,9 @@ async def run_turn(key, source, target, factory, fallback, emit, frames, audio, 
 
 
 async def handle_guarded_client(reader, writer, key, factory, fallback,
-                                *, min_confidence=.70, vad_threshold=.012):
+                                *, min_confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600):
+    if not 300 <= hangover_ms <= 1200 or (speculate_ms and not 200 <= speculate_ms < hangover_ms):
+        raise ValueError("Invalid local turn timing")
     async def emit(event):
         writer.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
         await asyncio.wait_for(writer.drain(), 2)
@@ -174,7 +202,7 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
 
     async def process(source, target):
         preroll = deque(maxlen=PREROLL_FRAMES)
-        task = turn_frames = audio = None
+        task = turn_frames = audio = gate = None
         silence = voice = 0
 
         async def push(frame):
@@ -209,23 +237,30 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     turn_frames = asyncio.Queue(maxsize=MAX_BACKLOG_FRAMES)
                     audio = bytearray()
                     silence = 0
+                    gate = QualityGate(emit, min_confidence)
                     task = asyncio.create_task(run_turn(key, source, target, factory,
-                                                        fallback, emit, turn_frames, audio,
-                                                        min_confidence))
+                                                        fallback, turn_frames, audio, gate))
                     for first in preroll:
                         await push(first)
                     preroll.clear()
                     continue
                 await push(frame)
+                if speech:
+                    # A resumed utterance makes the earlier audio snapshot stale.
+                    await gate.discard_candidate()
                 silence = 0 if speech else silence + len(frame)
-                if silence >= HANGOVER_BYTES:
+                if speculate_ms and silence >= speculate_ms * 32:
+                    await gate.speculate(bytes(audio), source, target, fallback)
+                if silence >= hangover_ms * 32:
                     await finish()
-                    task = turn_frames = audio = None
+                    task = turn_frames = audio = gate = None
                     voice = silence = 0
         finally:
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            if gate is not None:
+                await gate.discard_candidate()
 
     tasks = []
     try:

@@ -58,10 +58,10 @@ def ms(start):
     return (time.monotonic() - start) * 1000
 
 
-async def stream_clip(port, clip, client):
+async def stream_clip(port, clip, client, *, source="es", target="en", frame_bytes=FRAME):
     connect_started = time.monotonic()
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(b'{"source":"es","target":"en"}\n')
+    writer.write(json.dumps({"source": source, "target": target}).encode() + b"\n")
     await writer.drain()
     try:
         first = json.loads(await asyncio.wait_for(reader.readline(), 12))
@@ -76,15 +76,15 @@ async def stream_clip(port, clip, client):
         speech = asyncio.Queue(maxsize=16)
         transcript, translation, spoken = [], [], []
         last_partial = ""
-        fallback_requests, warnings, confidences = [], [], []
+        fallback_requests, warnings, confidences, speculations = [], [], [], []
         playout_end = 0.0
         first_text = first_audio = None
         forced_finish_ms = None
 
         async def upload():
             nonlocal forced_finish_ms
-            for pos in range(0, len(data), FRAME):
-                chunk = data[pos:pos + FRAME]
+            for pos in range(0, len(data), frame_bytes):
+                chunk = data[pos:pos + frame_bytes]
                 # Schedule relative to source clock rather than sleeping
                 # cumulatively; do not send samples before their capture time.
                 await asyncio.sleep(max(0, start + (pos + len(chunk)) / 32000 - time.monotonic()))
@@ -109,6 +109,8 @@ async def stream_clip(port, clip, client):
                     return
                 if kind == "fallback":
                     fallback_requests.append(event.get("text", "fallback"))
+                elif kind == "speculation":
+                    speculations.append(event.get("text", "speculation"))
                 elif kind == "warning":
                     warnings.append(event.get("text", "warning"))
                 elif kind == "quality":
@@ -127,7 +129,7 @@ async def stream_clip(port, clip, client):
         async def tts():
             nonlocal first_audio, playout_end
             while (text := await speech.get()) is not None:
-                response = await client.post(bench.TTS, json={"text": text, "language": "en"})
+                response = await client.post(bench.TTS, json={"text": text, "language": target})
                 response.raise_for_status()
                 duration = bench.duration_ms(response.content)
                 spoken.append(text)
@@ -153,6 +155,7 @@ async def stream_clip(port, clip, client):
         return {
             "missing": missing, "last_partial": last_partial,
             "fallback_requests": fallback_requests, "warnings": warnings, "confidences": confidences,
+            "speculations": speculations,
             "ideal_playout_end_after_clip_ms": None if first_audio is None else playout_end - clip.duration_ms,
             "text": " ".join(transcript), "translation": " ".join(translation),
             "spoken": " ".join(spoken), "connection_ms": connection_ms,

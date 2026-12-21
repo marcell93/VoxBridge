@@ -234,3 +234,54 @@ output, use a small calibrated local-VAD deadline, without double
 publishing competing audio or incurring Groq on all normal turns.
 Investigate semantic/context improvements separately and test real
 consented ES/EN audio, including Rioplatense speech and noisy calls.
+
+## Larger bilingual experiment (200+ distinct utterances)
+
+The checked-in `benchmarks/bilingual-dialogues.tsv` contains 100 authored
+Spanish/English reference pairs (200 distinct audio utterances), including
+Rioplatense expressions, questions, numbers, negations, support, IT, dates,
+long turns and corrections. Preparation varies eSpeak NG voices and rates,
+adds deterministic 15 dB additive noise or lower gain to a subset, and attempts
+20 Spanish + 20 English public human read-speech samples from the validation
+split of [Google FLEURS](https://huggingface.co/datasets/google/fleurs)
+(CC BY 4.0; dataset authors: Google; pinned per-language revisions and source
+IDs in the manifest). Human audio is optional and never replaced with fake
+human recordings. No private microphone audio is used.
+
+The new owner-only workflow label `run-streaming-scale` explicitly spends
+credits. It runs the early recovery route on every unique clip and the previous
+late recovery on 40 paired examples, using real-time 20 ms PCM capture frames
+and warmed bilingual Piper voices. It reports raw WER separately by direction,
+origin and conditions, completeness, p50/p95 first WAV-ready latency, ideal
+serialized playback completion, speculative requests and actual recoveries.
+Number formatting can inflate raw WER/lexical mismatches; neither those
+metrics nor spoken-text equality proves semantic translation accuracy.
+Missing samples remain in the denominator; failed/incomplete runs retain
+partial results. The aggregate requires each expected sample/mode exactly once.
+
+Opt-in experimental gateway flags:
+
+```bash
+python scripts/streaming_gateway.py --allow-cloud --fallback-groq --context software --speculate-ms 300 --hangover-ms 600
+```
+
+This starts **at most one speculative Groq request per local turn** after
+300 ms of silence if there is no provisional STT or Soniox has rejected a
+segment. It overlaps recovery with Soniox finalization and reuses a loopback HTTP
+client. If voice resumes, the candidate is discarded; one ordinary full-turn
+recovery may still be necessary. If Soniox commits speech, backup is discarded.
+Speculation can incur charges even if discarded. It remains disabled by
+default, and Groq Turbo remains the stable default profile pending the results.
+A configurable 300–1200 ms local hangover allows tuning; lower settings can
+split natural pauses, so validate before reducing them.
+
+Piper's optional `VOXBRIDGE_PIPER_MODEL_ES` sets a Spanish voice in addition to
+the existing `VOXBRIDGE_PIPER_MODEL`. Both are preloaded and cached.
+Without the optional model the legacy single-voice behavior is unchanged.
+
+For latency/data residency, `--region us|eu|jp|in` selects the documented
+[Soniox regional endpoint](https://docs.soniox.com/data-residency). Use a key
+created for that region; no automatic cross-region credential or audio
+ forwarding. The existing key and CI test retain the US region. A regional
+ comparison requires authorized separate project keys. Actual device playback,
+ interruptible translations and live two-person calls still require local tests.

@@ -22,6 +22,12 @@ from websockets.asyncio.client import connect
 HOST = "127.0.0.1"
 PORT = 8085
 URL = "wss://stt-rt.soniox.com/transcribe-websocket"
+REGION_URLS = {
+    "us": URL,
+    "eu": "wss://stt-rt.eu.soniox.com/transcribe-websocket",
+    "jp": "wss://stt-rt.jp.soniox.com/transcribe-websocket",
+    "in": "wss://stt-rt.in.soniox.com/transcribe-websocket",
+}
 MAX_FRAME = 6400  # 200 ms; capture normally sends 20 ms.
 MAX_TEXT = 32_768
 # Wait for whitespace following punctuation (or a confirmed endpoint). This
@@ -159,9 +165,9 @@ def configuration(source, target, *, profile="baseline", context="general", endp
 
 
 @asynccontextmanager
-async def soniox_session(key, source, target, *, profile="baseline", context="general", endpoint_ms=800):
+async def soniox_session(key, source, target, *, profile="baseline", context="general", endpoint_ms=800, region="us"):
     config = configuration(source, target, profile=profile, context=context, endpoint_ms=endpoint_ms)
-    async with connect(URL, additional_headers={"Authorization": f"Bearer {key}"},
+    async with connect(REGION_URLS[region], additional_headers={"Authorization": f"Bearer {key}"},
                        open_timeout=8, close_timeout=1, max_size=256 * 1024,
                        max_queue=8, compression=None) as socket:
         await socket.send(json.dumps(config))
@@ -236,7 +242,7 @@ async def handle_client(reader, writer, key, session_factory=soniox_session, *, 
             pass
 
 
-async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, fallback=False, confidence=.70, vad_threshold=.012):
+async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, fallback=False, confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, region="us"):
     # At most two simultaneous directions; don't queue additional cloud streams.
     active = 0
 
@@ -248,11 +254,14 @@ async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, 
             return
         active += 1
         try:
-            factory = partial(soniox_session, profile=profile, context=context, endpoint_ms=endpoint_ms)
+            factory = partial(soniox_session, profile=profile, context=context, endpoint_ms=endpoint_ms, region=region)
             if fallback:
-                from streaming_guard import handle_guarded_client, groq_fallback
-                await handle_guarded_client(reader, writer, key, factory, groq_fallback,
-                                            min_confidence=confidence, vad_threshold=vad_threshold)
+                from streaming_guard import handle_guarded_client, pooled_groq_fallback
+                import httpx
+                async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as http:
+                    await handle_guarded_client(reader, writer, key, factory, partial(pooled_groq_fallback, http),
+                                                min_confidence=confidence, vad_threshold=vad_threshold,
+                                                speculate_ms=speculate_ms, hangover_ms=hangover_ms)
             else:
                 await handle_client(reader, writer, key, factory, quality=True)
         finally:
@@ -271,10 +280,16 @@ def main():
     parser.add_argument("--profile", choices=["baseline", "tuned"], default="tuned")
     parser.add_argument("--context", choices=["general", "software"], default="general")
     parser.add_argument("--endpoint-ms", type=int, default=800)
+    parser.add_argument("--region", choices=sorted(REGION_URLS), default="us",
+                        help="Region of the Soniox project key; never send the key to another region")
     parser.add_argument("--fallback-groq", action="store_true",
                         help="Opt in to per-turn quality checks and local Groq gateway fallback")
     parser.add_argument("--min-confidence", type=float, default=.70)
     parser.add_argument("--vad-threshold", type=float, default=.012)
+    parser.add_argument("--speculate-ms", type=int, default=0,
+                        help="Opt-in early Groq recovery after local silence (0 disables extra paid requests)")
+    parser.add_argument("--hangover-ms", type=int, default=600,
+                        help="Local speech-turn silence in milliseconds (300–1200)")
     args = parser.parse_args()
     if not args.allow_cloud:
         parser.error("Explicit --allow-cloud is required")
@@ -283,9 +298,13 @@ def main():
         parser.error("Set SONIOX_API_KEY in the environment")
     if not 500 <= args.endpoint_ms <= 3000 or not 0 <= args.min_confidence <= 1 or not 0 < args.vad_threshold < 1:
         parser.error("Invalid endpoint delay, confidence or VAD threshold")
+    if not 300 <= args.hangover_ms <= 1200 or (args.speculate_ms and
+            (not args.fallback_groq or not 200 <= args.speculate_ms < args.hangover_ms)):
+        parser.error("Speculation needs --fallback-groq and 200 <= speculate-ms < hangover-ms")
     try:
         asyncio.run(serve(key, args.port, args.profile, args.context, args.endpoint_ms,
-                          args.fallback_groq, args.min_confidence, args.vad_threshold))
+                          args.fallback_groq, args.min_confidence, args.vad_threshold,
+                          args.speculate_ms, args.hangover_ms, args.region))
     except KeyboardInterrupt:
         pass
 
