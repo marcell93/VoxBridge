@@ -23,6 +23,10 @@ For Spanish-to-English calls on a CPU, see the [local CPU profile](docs/LOCAL_CP
 It uses the existing Whisper, OPUS-MT and Piper servers and emits final subtitles
 without repeatedly decoding the same audio.
 
+[Experimental hybrid mode](docs/CLOUD.md): use your own Groq or Deepgram API key
+for cloud STT and optional Groq translation, keeping voice synthesis local.
+The local mode remains the default until the real benchmarks justify a switch.
+
 [Measure latency and speech accuracy](docs/PERFORMANCE.md) on the same Spanish
 recordings across model changes, or run the hardware-free audio benchmark
 with `cargo run --locked --release --no-default-features --example bench_audio`.

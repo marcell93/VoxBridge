@@ -117,3 +117,7 @@ a passing check, including sample loss, extra previews in the CPU profile and
 changes to its pause budget. The current profile finalizes after 300 ms of
 hangover plus one 20 ms decision frame in an aligned synthetic turn.
 The CI workload uses no voice models, private recordings or microphone.
+
+For a paid, opt-in comparison using the same corpus and local Piper voice, see
+[the hybrid cloud test procedure](CLOUD.md). It includes cost estimates and a
+minimum p50 improvement gate without relaxing the accuracy checks.
