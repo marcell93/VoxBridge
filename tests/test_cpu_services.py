@@ -3,6 +3,7 @@ import importlib
 import io
 import os
 import sys
+import struct
 import tempfile
 import unittest
 import wave
@@ -48,6 +49,19 @@ class CpuServicesTests(unittest.TestCase):
             self.assertIs(piper.get_voice(), piper.get_voice())
             self.assertEqual(piper.health()["sample_rate"], 24000)
             package.PiperVoice.load.assert_called_once()
+
+    def test_piper_stream_frames_and_bilingual_model_selection(self):
+        from fastapi.testclient import TestClient
+        spanish = SimpleNamespace(synthesize=lambda _: [
+            SimpleNamespace(audio_int16_bytes=b"\x01\x00\x02\x00"),
+            SimpleNamespace(audio_int16_bytes=b"\x03\x00")])
+        with patch.object(piper, "get_voice", return_value=(spanish, 16000)) as voice:
+            result = TestClient(piper.app).post("/v1/tts-stream", json={"text": "Hola.", "language": "es"})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.headers["x-voxbridge-sample-rate"], "16000")
+            self.assertEqual(result.content, struct.pack("<I", 4) + b"\x01\x00\x02\x00" +
+                             struct.pack("<I", 2) + b"\x03\x00" + struct.pack("<I", 0))
+            voice.assert_called_once_with("es")
 
     def test_recording_resumes_without_overwriting_a_clip(self):
         device = MagicMock()

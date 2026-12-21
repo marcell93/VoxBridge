@@ -285,3 +285,28 @@ created for that region; no automatic cross-region credential or audio
  forwarding. The existing key and CI test retain the US region. A regional
  comparison requires authorized separate project keys. Actual device playback,
  interruptible translations and live two-person calls still require local tests.
+
+### Opt-in incremental Piper PCM playback
+
+For modern Piper (the tested package is `piper-tts==1.9.2`), the local
+`/v1/tts-stream` endpoint returns framed native mono PCM16, one synthesized
+sentence at a time (a length header, audio bytes, and a zero-length terminal
+frame). Set in the streaming profile TOML:
+
+```toml
+[providers]
+# Keep the existing STT / translator settings.
+tts = "http-stream"
+tts_endpoint = "http://127.0.0.1:8081/v1/tts-stream"
+```
+
+The Rust streaming pipeline validates framing and sample rate, converts each
+chunk to pipeline PCM, and forwards it without waiting for the rest of the
+utterance. It estimates the serial playback horizon for echo suppression rather
+than shortening echo hold on a later short fragment. Existing WAV, clone TTS
+and dummy providers still work unchanged; the experimental mode requires
+modern Piper and is not enabled automatically. It is sentence-chunk streaming,
+not incremental acoustic generation inside a sentence. Device buffers,
+overlapping speakers and interruptions still need local audio tests. An
+independent, no-secret, CPU-only label `run-piper-streaming` compares 20
+identical short/multi-sentence prompts in both modes.

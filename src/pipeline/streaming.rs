@@ -222,11 +222,13 @@ async fn run_stream(
                         .try_send(text)
                         .context("TTS fell behind the live stream")?;
                 }
-                "fallback" | "warning" => {
+                "fallback" | "warning" | "speculation" => {
                     let _ = events.send(PipelineEvent::Stage {
                         direction,
                         stage: if event.kind == "fallback" {
                             "STREAM FALLBACK"
+                        } else if event.kind == "speculation" {
+                            "STREAM SPECULATION"
                         } else {
                             "STREAM WARNING"
                         }
@@ -242,36 +244,49 @@ async fn run_stream(
         }
     };
     let synthesize = async {
+        // Keep the predicted serial playback horizon, including previously
+        // queued chunks. Otherwise a later short chunk can shorten echo hold
+        // while earlier audio is still playing.
+        let mut playout_end = Instant::now();
         while let Some(text) = speech_rx.recv().await {
             if !controls.processing_enabled() || !controls.audio_translation() {
                 continue;
             }
             let start = Instant::now();
-            let mut audio = tts.synthesize(&text, target).await?;
-            if !controls.processing_enabled() || !controls.audio_translation() {
-                continue;
-            }
-            apply_gain_and_limit(
-                &mut audio.samples,
-                config.audio.output_gain,
-                config.audio.soft_limiter,
-            );
-            let duration = Duration::from_secs_f64(
-                audio.samples.len() as f64 / f64::from(PIPELINE_SAMPLE_RATE),
-            );
-            // Don't let an unbounded playback queue accumulate stale speech.
-            pcm.try_send(audio.samples)
-                .context("playback fell behind the live stream")?;
-            match direction {
-                PipelineDirection::Outbound => echo.notify_outbound_tts(duration),
-                PipelineDirection::Inbound => echo.notify_inbound_tts(duration),
-            }
-            let _ = events.send(PipelineEvent::Stage {
-                direction,
-                stage: "STREAM AUDIO READY".into(),
-                detail: text,
-                elapsed_ms: start.elapsed().as_millis(),
-            });
+            let mut first = true;
+            tts.synthesize_chunks(&text, target, &mut |mut audio| {
+                if !controls.processing_enabled() || !controls.audio_translation() {
+                    return Ok(());
+                }
+                apply_gain_and_limit(
+                    &mut audio.samples,
+                    config.audio.output_gain,
+                    config.audio.soft_limiter,
+                );
+                let duration = Duration::from_secs_f64(
+                    audio.samples.len() as f64 / f64::from(PIPELINE_SAMPLE_RATE),
+                );
+                pcm.try_send(audio.samples)
+                    .context("playback fell behind the live stream")?;
+                let now = Instant::now();
+                playout_end = playout_end.max(now) + duration;
+                let remaining = playout_end.saturating_duration_since(now);
+                match direction {
+                    PipelineDirection::Outbound => echo.notify_outbound_tts(remaining),
+                    PipelineDirection::Inbound => echo.notify_inbound_tts(remaining),
+                }
+                if first {
+                    first = false;
+                    let _ = events.send(PipelineEvent::Stage {
+                        direction,
+                        stage: "STREAM AUDIO READY".into(),
+                        detail: text.clone(),
+                        elapsed_ms: start.elapsed().as_millis(),
+                    });
+                }
+                Ok(())
+            })
+            .await?;
         }
         Ok::<(), anyhow::Error>(())
     };

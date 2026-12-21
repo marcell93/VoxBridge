@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import io
 import os
+import struct
 import wave
 from threading import Lock
 
-from fastapi import FastAPI
-from fastapi.responses import Response
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 import uvicorn
 
@@ -98,6 +99,39 @@ def tts(req: TtsRequest):
 
     raw = buf.getvalue()
     return Response(content=raw, media_type="audio/wav")
+
+
+@app.post("/v1/tts-stream")
+def tts_stream(req: TtsRequest):
+    """Length-framed native PCM; release each Piper sentence as soon as ready.
+
+    Only the modern Piper chunk API is supported on this explicit endpoint.
+    Each frame is u32 LE byte length + S16LE samples; zero length is EOF.
+    The client must reject a truncated response rather than replaying speech.
+    """
+    text = (req.text or "").strip()
+    if not text or len(text) > 4000:
+        raise HTTPException(400, "expected 1–4000 text characters")
+    voice, rate = get_voice(req.language)
+    if not hasattr(voice, "synthesize"):
+        raise HTTPException(501, "streaming needs modern Piper")
+    if not 8000 <= rate <= 48000:
+        raise HTTPException(503, "unsupported voice sample rate")
+
+    def frames():
+        for chunk in voice.synthesize(text):
+            audio = getattr(chunk, "audio_int16_bytes", None)
+            if audio is None and hasattr(chunk, "audio_int16"):
+                audio = chunk.audio_int16.tobytes()
+            if not audio:
+                continue
+            if len(audio) % 2 or len(audio) > rate * 2 * 30:
+                raise RuntimeError("invalid Piper PCM frame")
+            yield struct.pack("<I", len(audio)) + audio
+        yield struct.pack("<I", 0)
+
+    return StreamingResponse(frames(), media_type="application/x-voxbridge-pcm",
+                             headers={"X-VoxBridge-Sample-Rate": str(rate)})
 
 
 if __name__ == "__main__":

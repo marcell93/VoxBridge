@@ -113,7 +113,7 @@ pub struct ProviderConfig {
     /// Model name for Ollama / OpenAI-compatible chat translation.
     pub translator_model: Option<String>,
 
-    /// TTS backend: "dummy" | "piper" | "http".
+    /// TTS backend: "dummy" | "piper" | "http" | "http-stream".
     pub tts: String,
     /// Piper binary path (used when tts = "piper").
     pub piper_bin: Option<String>,
@@ -374,7 +374,7 @@ impl Config {
             &self.providers.translator,
             &["dummy", "http", "ollama", "streaming"],
         )?;
-        validate_provider("tts", &self.providers.tts, &["dummy", "piper", "http"])?;
+        validate_provider("tts", &self.providers.tts, &["dummy", "piper", "http", "http-stream"])?;
 
         if !(0.0..=1.0).contains(&self.vad.energy_threshold) {
             bail!("vad.energy_threshold must be in [0.0, 1.0]");
@@ -431,8 +431,8 @@ impl Config {
         if self.providers.tts == "piper" && self.providers.piper_model.is_none() {
             bail!("providers.piper_model is required when tts = \"piper\"");
         }
-        if self.providers.tts == "http" && self.providers.tts_endpoint.is_none() {
-            bail!("providers.tts_endpoint is required when tts = \"http\"");
+        if matches!(self.providers.tts.as_str(), "http" | "http-stream") && self.providers.tts_endpoint.is_none() {
+            bail!("providers.tts_endpoint is required for HTTP TTS");
         }
 
         #[cfg(not(feature = "whisper-local"))]
