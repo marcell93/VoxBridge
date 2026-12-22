@@ -123,6 +123,7 @@ on utterance length and number of directions; short Groq clips incur the 10 s
 minimum. Official references: [Groq STT](https://console.groq.com/docs/speech-to-text),
 [Groq MT](https://console.groq.com/docs/model/openai/gpt-oss-20b),
 [Deepgram pricing](https://deepgram.com/pricing).
+Conversation-hour estimates for Groq, Deepgram and Soniox: [COSTS.md](COSTS.md).
 
 ## Tests and status
 

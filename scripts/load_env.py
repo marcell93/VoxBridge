@@ -23,3 +23,16 @@ def load_repo_env() -> None:
             value = value[1:-1]
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+_TRUE = {"1", "true", "yes", "on"}
+
+
+def env_flag(name: str) -> bool:
+    """Return True when an environment variable is an explicit on value."""
+    return os.environ.get(name, "").strip().lower() in _TRUE
+
+
+def cloud_opt_in(cli_flag: bool) -> bool:
+    """Paid cloud transfer requires --allow-cloud or VOXBRIDGE_ALLOW_CLOUD."""
+    return bool(cli_flag) or env_flag("VOXBRIDGE_ALLOW_CLOUD")

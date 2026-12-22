@@ -19,7 +19,7 @@ from functools import partial
 
 from websockets.asyncio.client import connect
 
-from load_env import load_repo_env
+from load_env import cloud_opt_in, env_flag, load_repo_env
 
 HOST = "127.0.0.1"
 PORT = 8085
@@ -49,8 +49,9 @@ class ProviderError(RuntimeError):
             kind = "unknown"
         raw = str(message.get("error_message", "")).lower()
         fields = [field for field in ("model", "translation", "language_hints",
-                  "max_endpoint_delay_ms", "audio_format", "sample_rate", "num_channels",
-                  "billing", "credit", "quota", "permission", "region", "api_key")
+                  "max_endpoint_delay_ms", "endpoint_sensitivity", "audio_format",
+                  "sample_rate", "num_channels", "billing", "credit", "quota",
+                  "permission", "region", "api_key")
                   if field in raw]
         super().__init__(f"Soniox error {code} ({kind})" +
                          (f"; related fields: {', '.join(fields)}" if fields else ""))
@@ -128,14 +129,43 @@ class Tokens:
         return events
 
 
-# General domain vocabulary, not expected sentences from the benchmark.
-SOFTWARE_TERMS = ["API", "backend", "frontend", "servidor", "repositorio", "deploy",
-                  "pull request", "GitHub", "base de datos", "producción", "commit",
-                  "branch", "pipeline", "release", "debug", "endpoint", "rollback",
-                  "logs", "incidencia", "pantalla", "código", "revisión"]
+# Domain vocabulary, not expected benchmark sentences. Spoken-language spelling
+# is listed first; inbound sessions reverse the same glossary.
+# Keep uncommon technical words; leave out everyday words that can bias ASR.
+SOFTWARE_TERMS = {
+    "es": ["API", "backend", "frontend", "servidor", "repositorio", "deploy",
+           "pull request", "GitHub", "base de datos", "commit", "branch",
+           "pipeline", "rollback", "endpoint", "Slack", "Teams", "Zoom",
+           "compartir pantalla", "jueves de mañana"],
+    "en": ["API", "backend", "frontend", "server", "repository", "deploy",
+           "pull request", "GitHub", "database", "commit", "branch",
+           "pipeline", "rollback", "endpoint", "Slack", "Teams", "Zoom",
+           "screen sharing", "Thursday morning"],
+}
 SOFTWARE_TRANSLATIONS = [("servidor", "server"), ("repositorio", "repository"),
                          ("producción", "production"), ("base de datos", "database"),
-                         ("despliegue", "deployment"), ("incidencia", "incident")]
+                         ("despliegue", "deployment"), ("incidencia", "incident"),
+                         ("compartir pantalla", "share the screen"),
+                         ("compartí la pantalla", "share the screen"),
+                         ("compartí tu pantalla", "share your screen"),
+                         ("me pasás el dato", "can you give me that info"),
+                         ("jueves de mañana", "Thursday morning"),
+                         ("pull request", "pull request"), ("Slack", "Slack")]
+CONTEXT_TEXT = {
+    "es": ("Llamada de trabajo en vivo, a menudo en Slack o Teams. El español puede "
+           "ser latinoamericano o rioplatense. Los imperativos con voseo como "
+           "\"compartí\", \"mandá\" o \"pasame\" son órdenes, no pasado. "
+           "Se mencionan servidores, repositorios, pull requests, producción, "
+           "pantallas compartidas y horarios. \"Jueves de mañana\" significa "
+           "Thursday morning. Si se habla de dinero, \"invertir\" significa "
+           "invest; si se habla de datos, puede significar invert."),
+    "en": ("Live workplace call, often on Slack or Teams. Speakers may mix English "
+           "with software terms. Topics include servers, repositories, pull requests, "
+           "production, screen sharing and schedules. \"Thursday morning\" means "
+           "jueves de mañana, not tomorrow Thursday. Rioplatense voseo imperatives "
+           "are commands. \"Invertir\" means invest money unless the sentence is "
+           "about reversing or inverting data."),
+}
 
 
 def configuration(source, target, *, profile="baseline", context="general", endpoint_ms=800):
@@ -153,14 +183,17 @@ def configuration(source, target, *, profile="baseline", context="general", endp
         "translation": {"type": "one_way", "target_language": target},
     }
     if profile == "tuned":
-        config.update(language_hints_strict=True, max_endpoint_delay_ms=endpoint_ms)
+        # Negative sensitivity waits through fillers and short pauses.
+        config.update(language_hints_strict=True, max_endpoint_delay_ms=endpoint_ms,
+                      endpoint_sensitivity=-0.3)
         config["context"] = {
             "general": [{"key": "topic", "value": "live workplace conversation"},
                         {"key": "Spanish dialect", "value": "Latin American and Rioplatense Spanish"}]
         }
+        config["context"]["text"] = CONTEXT_TEXT[source]
         if context == "software":
             config["context"]["general"].append({"key": "domain", "value": "software engineering and IT"})
-            config["context"]["terms"] = SOFTWARE_TERMS
+            config["context"]["terms"] = SOFTWARE_TERMS[source]
             pairs = SOFTWARE_TRANSLATIONS if source == "es" else [(b, a) for a, b in SOFTWARE_TRANSLATIONS]
             config["context"]["translation_terms"] = [{"source": a, "target": b} for a, b in pairs]
     return config
@@ -258,9 +291,9 @@ async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, 
         try:
             factory = partial(soniox_session, profile=profile, context=context, endpoint_ms=endpoint_ms, region=region)
             if fallback:
-                from streaming_guard import handle_guarded_client, pooled_groq_fallback
+                from streaming_guard import FALLBACK_TIMEOUT_S, handle_guarded_client, pooled_groq_fallback
                 import httpx
-                async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as http:
+                async with httpx.AsyncClient(timeout=FALLBACK_TIMEOUT_S, trust_env=False, follow_redirects=False) as http:
                     await handle_guarded_client(reader, writer, key, factory, partial(pooled_groq_fallback, http),
                                                 min_confidence=confidence, vad_threshold=vad_threshold,
                                                 speculate_ms=speculate_ms, hangover_ms=hangover_ms, quiet_input=quiet_input)
@@ -280,7 +313,7 @@ def main():
     parser.add_argument("--allow-cloud", action="store_true")
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--profile", choices=["baseline", "tuned"], default="tuned")
-    parser.add_argument("--context", choices=["general", "software"], default="general")
+    parser.add_argument("--context", choices=["general", "software"], default=None)
     parser.add_argument("--endpoint-ms", type=int, default=800)
     parser.add_argument("--region", choices=sorted(REGION_URLS), default="us",
                         help="Region of the Soniox project key; never send the key to another region")
@@ -296,22 +329,29 @@ def main():
                         help="Local speech-turn silence in milliseconds (300–1200)")
     load_repo_env()
     args = parser.parse_args()
-    if not args.allow_cloud:
-        parser.error("Explicit --allow-cloud is required")
+    if not cloud_opt_in(args.allow_cloud):
+        parser.error("Explicit --allow-cloud or VOXBRIDGE_ALLOW_CLOUD=1 is required")
     key = os.environ.get("SONIOX_API_KEY", "").strip()
     if not key:
         parser.error("Set SONIOX_API_KEY in the environment")
+    context = args.context or os.environ.get("VOXBRIDGE_SONIOX_CONTEXT", "general").strip().lower() or "general"
+    fallback = args.fallback_groq or env_flag("VOXBRIDGE_SONIOX_GUARD")
+    quiet_input = args.quiet_input or env_flag("VOXBRIDGE_SONIOX_QUIET")
+    if context not in {"general", "software"}:
+        parser.error("VOXBRIDGE_SONIOX_CONTEXT must be general or software")
     if not 500 <= args.endpoint_ms <= 3000 or not 0 <= args.min_confidence <= 1 or not 0 < args.vad_threshold < 1:
         parser.error("Invalid endpoint delay, confidence or VAD threshold")
     if not 300 <= args.hangover_ms <= 1200 or (args.speculate_ms and
-            (not args.fallback_groq or not 200 <= args.speculate_ms < args.hangover_ms)):
-        parser.error("Speculation needs --fallback-groq and 200 <= speculate-ms < hangover-ms")
-    if args.quiet_input and not args.fallback_groq:
-        parser.error("--quiet-input requires --fallback-groq")
+            (not fallback or not 200 <= args.speculate_ms < args.hangover_ms)):
+        parser.error("Speculation needs --fallback-groq and 200 <= speculate-ms < hangover_ms")
+    if quiet_input and not fallback:
+        parser.error("--quiet-input requires --fallback-groq or VOXBRIDGE_SONIOX_GUARD=1")
+    if fallback and not os.environ.get("GROQ_API_KEY", "").strip():
+        parser.error("Guarded Soniox recovery requires GROQ_API_KEY")
     try:
-        asyncio.run(serve(key, args.port, args.profile, args.context, args.endpoint_ms,
-                          args.fallback_groq, args.min_confidence, args.vad_threshold,
-                          args.speculate_ms, args.hangover_ms, args.region, args.quiet_input))
+        asyncio.run(serve(key, args.port, args.profile, context, args.endpoint_ms,
+                          fallback, args.min_confidence, args.vad_threshold,
+                          args.speculate_ms, args.hangover_ms, args.region, quiet_input))
     except KeyboardInterrupt:
         pass
 

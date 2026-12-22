@@ -79,6 +79,12 @@ class CloudTests(unittest.TestCase):
     def test_consent_and_missing_keys_fail_before_network(self):
         with self.assertRaisesRegex(ValueError, "allow-cloud"):
             cloud.create_app("groq", "groq")
+        from load_env import cloud_opt_in
+        with patch.dict(os.environ, {"VOXBRIDGE_ALLOW_CLOUD": "1"}):
+            self.assertTrue(cloud_opt_in(False))
+        with patch.dict(os.environ, {"VOXBRIDGE_ALLOW_CLOUD": "0"}):
+            self.assertFalse(cloud_opt_in(False))
+            self.assertTrue(cloud_opt_in(True))
         with patch.dict(os.environ, {"GROQ_API_KEY": "", "DEEPGRAM_API_KEY": ""}):
             with self.assertRaisesRegex(ValueError, "GROQ_API_KEY"):
                 cloud.create_app("groq", "groq", allow_cloud=True)

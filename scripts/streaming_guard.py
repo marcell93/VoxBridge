@@ -12,6 +12,7 @@ from collections import deque
 import io
 import json
 import math
+import re
 import struct
 import wave
 
@@ -26,6 +27,11 @@ MIN_VOICE_BYTES = 100 * 32
 MAX_TURN_BYTES = 25 * 32000
 MAX_BACKLOG_FRAMES = 100
 GROQ = "http://127.0.0.1:8084"
+FALLBACK_TIMEOUT_S = 10
+QUIET_CONTINUE = .0025
+QUIET_HANGOVER_MS = 1400
+QUIET_MAX_GAIN = 128.0
+WORD = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ']+")
 
 
 def rms(frame):
@@ -55,6 +61,11 @@ class QuietInput:
         if not self.enabled or not preroll:
             return
         values = sorted(rms(frame) for frame in preroll)
+        # Keep the normal VAD floor once the preroll already has ordinary
+        # speech energy; otherwise quiet tails retrigger extra turns.
+        if values[-1] >= self.base:
+            self.threshold = self.base
+            return
         ambient = values[(len(values) - 1) // 5]
         self.threshold = min(self.base, max(.0002, ambient * 3.0))
 
@@ -64,7 +75,7 @@ class QuietInput:
         levels = sorted(rms(f) for f in preroll if voiced(f, self.threshold))
         if levels:
             level = levels[round(.7 * (len(levels) - 1))]
-            self.gain = min(64.0, max(1.0, .06 / max(.0002, level)))
+            self.gain = min(QUIET_MAX_GAIN, max(1.0, .06 / max(.0002, level)))
 
     def amplify(self, frame):
         if not self.enabled or self.gain <= 1:
@@ -72,7 +83,7 @@ class QuietInput:
         energy = rms(frame)
         # Reduce gain quickly on louder speech; don't chase quiet gaps.
         if energy >= self.threshold * 2:
-            desired = min(64.0, max(1.0, .06 / energy))
+            desired = min(QUIET_MAX_GAIN, max(1.0, .06 / energy))
             if desired < self.gain:
                 self.gain = max(desired, self.gain * .5)
         samples = [x[0] for x in struct.iter_unpack("<h", frame)]
@@ -81,9 +92,37 @@ class QuietInput:
         gain = min(self.gain, 30000 / max(1, peak))
         return b"".join(struct.pack("<h", round(v * gain)) for v in samples)
 
+    def speech_threshold(self):
+        # After gain, judge continuation on the boosted signal so quiet
+        # consonants are not treated as the end of the local turn.
+        return QUIET_CONTINUE if self.enabled else self.base
+
     def reset(self):
         self.threshold = self.base
         self.gain = 1.0
+
+
+def looks_untranslated(source, target):
+    """True when a longer translation mostly copies the source words."""
+    src = [w.lower() for w in WORD.findall(source) if len(w) > 2]
+    tgt = {w.lower() for w in WORD.findall(target) if len(w) > 2}
+    if len(src) < 3 or not tgt:
+        return False
+    overlap = sum(1 for word in src if word in tgt)
+    return overlap / len(src) >= .6
+
+
+VOSEO_COMMAND = re.compile(
+    r"\b(compartí|mandá|mandale|pasame|pasá|fijate|avisame|revisá)\b", re.I)
+PAST_MARK = re.compile(r"\b(ayer|anoche|recién|already|yesterday)\b", re.I)
+EN_PAST = re.compile(r"\bI (shared|sent|passed|told|asked|checked)\b", re.I)
+
+
+def voseo_as_past(source, target):
+    """Rioplatense imperatives must not be spoken as English past tense."""
+    if PAST_MARK.search(source):
+        return False
+    return bool(VOSEO_COMMAND.search(source) and EN_PAST.search(target))
 
 
 def wav_bytes(pcm):
@@ -96,16 +135,29 @@ def wav_bytes(pcm):
         return buf.getvalue()
 
 
-async def pooled_groq_fallback(client, pcm, source, target):
-    """Use the fixed loopback service with a reusable HTTP connection."""
-    resp = await client.post(GROQ + "/v1/audio/transcriptions",
-                             files={"file": ("turn.wav", wav_bytes(pcm), "audio/wav")},
-                             data={"language": source, "response_format": "json"})
-    text = resp.raise_for_status().json()["text"].strip()
+async def pooled_groq_fallback(client, pcm, source, target, hint=""):
+    """Use the fixed loopback service with a reusable HTTP connection.
+
+    If Whisper is unavailable, translate the rejected Soniox transcript
+    instead of dropping the turn.
+    """
+    text = ""
+    try:
+        resp = await client.post(GROQ + "/v1/audio/transcriptions",
+                                 files={"file": ("turn.wav", wav_bytes(pcm), "audio/wav")},
+                                 data={"language": source, "response_format": "json"})
+        text = resp.raise_for_status().json()["text"].strip()
+    except Exception:
+        text = ""
+    if not text:
+        text = (hint or "").strip()
     if not text:
         raise RuntimeError("Groq returned empty transcript")
     resp = await client.post(GROQ + "/v1/chat/completions", json={"messages": [
-        {"role": "system", "content": f"Translate from {source} into {target}."},
+        {"role": "system", "content": (
+            f"Translate from {source} into {target}. "
+            "Rioplatense voseo imperatives such as compartí, mandá or pasame "
+            "are commands, not past tense.")},
         {"role": "user", "content": text}]})
     translated = resp.raise_for_status().json()["choices"][0]["message"]["content"].strip()
     if not translated:
@@ -113,9 +165,9 @@ async def pooled_groq_fallback(client, pcm, source, target):
     return text, translated
 
 
-async def groq_fallback(pcm, source, target):
-    async with httpx.AsyncClient(timeout=4, trust_env=False, follow_redirects=False) as client:
-        return await pooled_groq_fallback(client, pcm, source, target)
+async def groq_fallback(pcm, source, target, hint=""):
+    async with httpx.AsyncClient(timeout=FALLBACK_TIMEOUT_S, trust_env=False, follow_redirects=False) as client:
+        return await pooled_groq_fallback(client, pcm, source, target, hint)
 
 
 class QualityGate:
@@ -133,6 +185,7 @@ class QualityGate:
         self.seen_partial = False
         self.speculated = False
         self.candidate = None
+        self.rejected_source = ""
 
     async def speculate(self, pcm, source, target, fallback):
         if self.speculated or self.committed or (self.seen_partial and not self.rejected):
@@ -140,7 +193,8 @@ class QualityGate:
         self.speculated = True
         await self.emit({"kind": "speculation", "text": "Early Groq recovery started"})
         if not self.committed:
-            self.candidate = asyncio.create_task(asyncio.wait_for(fallback(pcm, source, target), 4))
+            self.candidate = asyncio.create_task(
+                asyncio.wait_for(fallback(pcm, source, target, self.rejected_source), FALLBACK_TIMEOUT_S))
 
     async def discard_candidate(self):
         if self.candidate is not None:
@@ -164,9 +218,15 @@ class QualityGate:
             reason = "incomplete endpoint"
         elif confidence is None or confidence < self.threshold:
             reason = "low or missing confidence"
+        elif looks_untranslated(source, target):
+            reason = "untranslated output"
+        elif voseo_as_past(source, target):
+            reason = "voseo imperative translated as past"
         if reason:
             self.rejected = True
             self.reasons.append(reason)
+            if source:
+                self.rejected_source = (self.rejected_source + " " + source).strip()
         if self.rejected:
             # If earlier audio was committed, never replay the full turn.
             return
@@ -189,7 +249,8 @@ class QualityGate:
                 candidate, self.candidate = self.candidate, None
                 text, translation = await candidate
             else:
-                text, translation = await asyncio.wait_for(fallback(pcm, source, target), 4)
+                text, translation = await asyncio.wait_for(
+                    fallback(pcm, source, target, self.rejected_source), FALLBACK_TIMEOUT_S)
             if not text.strip() or not translation.strip():
                 raise RuntimeError("empty fallback")
         except Exception:
@@ -233,6 +294,10 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                                 *, min_confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, quiet_input=False):
     if not 300 <= hangover_ms <= 1200 or (speculate_ms and not 200 <= speculate_ms < hangover_ms):
         raise ValueError("Invalid local turn timing")
+    if quiet_input:
+        hangover_ms = max(hangover_ms, QUIET_HANGOVER_MS)
+        if speculate_ms and speculate_ms >= hangover_ms:
+            raise ValueError("Invalid local turn timing")
     async def emit(event):
         writer.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
         await asyncio.wait_for(writer.drain(), 2)
@@ -257,12 +322,14 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
         level = QuietInput(vad_threshold, quiet_input)
         task = turn_frames = audio = gate = None
         silence = voice = 0
+        last_loud = turn_peak = 0.0
 
-        async def push(frame):
+        async def push(frame, *, amplify=True):
             if task.done():
                 await task
                 raise RuntimeError("turn ended unexpectedly")
-            frame = level.amplify(frame)
+            if amplify:
+                frame = level.amplify(frame)
             audio.extend(frame)
             if len(audio) > MAX_TURN_BYTES:
                 raise RuntimeError("guarded turn exceeded 25 seconds; use shorter pauses")
@@ -280,7 +347,6 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     await finish()
                     await emit({"kind": "finished"})
                     return
-                speech = voiced(frame, level.threshold)
                 if task is None:
                     preroll.append(frame)
                     level.calibrate(preroll)
@@ -289,7 +355,12 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     voice = sum(len(f) for f in preroll if voiced(f, level.threshold))
                     if voice < MIN_VOICE_BYTES:
                         continue
+                    # After ordinary-level speech, ignore room tone that would
+                    # otherwise start a second quiet-adapted turn.
+                    if last_loud >= .01 and max(rms(f) for f in preroll) < last_loud * .1:
+                        continue
                     level.activate(preroll)
+                    turn_peak = 0.0
                     turn_frames = asyncio.Queue(maxsize=MAX_BACKLOG_FRAMES)
                     audio = bytearray()
                     silence = 0
@@ -297,10 +368,14 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     task = asyncio.create_task(run_turn(key, source, target, factory,
                                                         fallback, turn_frames, audio, gate))
                     for first in preroll:
+                        turn_peak = max(turn_peak, rms(first))
                         await push(first)
                     preroll.clear()
                     continue
-                await push(frame)
+                turn_peak = max(turn_peak, rms(frame))
+                boosted = level.amplify(frame)
+                await push(boosted, amplify=False)
+                speech = voiced(boosted, level.speech_threshold())
                 if speech:
                     # A resumed utterance makes the earlier audio snapshot stale.
                     await gate.discard_candidate()
@@ -309,6 +384,7 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     await gate.speculate(bytes(audio), source, target, fallback)
                 if silence >= hangover_ms * 32:
                     await finish()
+                    last_loud = turn_peak
                     task = turn_frames = audio = gate = None
                     level.reset()
                     voice = silence = 0

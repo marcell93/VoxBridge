@@ -23,12 +23,26 @@ class QualityTests(unittest.TestCase):
     def test_tuned_profiles_are_bounded_and_reversible(self):
         baseline = configuration("es", "en")
         self.assertNotIn("context", baseline)
+        tuned_general = configuration("es", "en", profile="tuned")
+        self.assertIn("rioplatense", tuned_general["context"]["text"])
+        self.assertNotIn("terms", tuned_general["context"])
         tuned = configuration("es", "en", profile="tuned", context="software")
         self.assertTrue(tuned["language_hints_strict"])
         self.assertEqual(tuned["max_endpoint_delay_ms"], 800)
+        self.assertEqual(tuned["endpoint_sensitivity"], -0.3)
         self.assertIn("servidor", tuned["context"]["terms"])
+        self.assertNotIn("pantalla", tuned["context"]["terms"])
+        self.assertIn("Jueves de mañana", tuned["context"]["text"])
+        self.assertIn("voseo", tuned["context"]["text"])
+        self.assertIn({"source": "jueves de mañana", "target": "Thursday morning"},
+                      tuned["context"]["translation_terms"])
+        self.assertIn({"source": "compartí la pantalla", "target": "share the screen"},
+                      tuned["context"]["translation_terms"])
         inbound = configuration("en", "es", profile="tuned", context="software")
+        self.assertIn("server", inbound["context"]["terms"])
         self.assertIn({"source": "server", "target": "servidor"}, inbound["context"]["translation_terms"])
+        self.assertIn({"source": "Thursday morning", "target": "jueves de mañana"},
+                      inbound["context"]["translation_terms"])
         with self.assertRaises(ValueError):
             configuration("es", "en", profile="tuned", endpoint_ms=1)
 
@@ -59,7 +73,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
     async def emit(self, event):
         self.events.append(event)
 
-    async def fallback(self, audio, source, target):
+    async def fallback(self, audio, source, target, hint=""):
         self.calls.append((audio, source, target))
         return "Hola.", "Hello."
 
@@ -97,6 +111,25 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(g.committed)
         await g.finish(b"audio", "es", "en", self.fallback)
         self.assertEqual(len(self.calls), 1)
+
+    async def test_voseo_imperative_past_translation_uses_fallback(self):
+        g = QualityGate(self.emit, .7)
+        await g.event(quality("Compartí la pantalla, por favor.",
+                              "I shared the screen. Please.", .95))
+        await g.finish(b"audio", "es", "en", self.fallback)
+        self.assertEqual(self.calls, [(b"audio", "es", "en")])
+        self.assertTrue(any(e.get("text") == "voseo imperative translated as past"
+                            for e in self.events if e["kind"] == "fallback"))
+
+    async def test_untranslated_endpoint_uses_fallback(self):
+        g = QualityGate(self.emit, .7)
+        await g.event(quality("Please share your screen now.",
+                              "Please share your screen now.", .96))
+        await g.finish(b"audio", "en", "es", self.fallback)
+        self.assertEqual(self.calls, [(b"audio", "en", "es")])
+        self.assertEqual([e["text"] for e in self.events if e["kind"] == "speech"], ["Hello."])
+        self.assertTrue(any(e.get("text") == "untranslated output" for e in self.events
+                            if e["kind"] == "fallback"))
 
     async def test_fallback_error_is_visible_not_retried(self):
         async def fail(*args):
@@ -136,7 +169,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             sockets.append(socket)
             yield socket
 
-        async def fallback(pcm, source, target):
+        async def fallback(pcm, source, target, hint=""):
             calls.append((pcm, source, target))
             return "Hola", "Hello"
 
@@ -318,3 +351,23 @@ class QuietInputTests(unittest.TestCase):
         input_level.calibrate([noise] * 10)
         self.assertFalse(voiced(noise, input_level.threshold))
         self.assertFalse(voiced(bytes(640), input_level.threshold))
+
+    def test_boosted_quiet_speech_stays_above_continue_threshold(self):
+        from streaming_guard import QuietInput, rms
+        quiet = struct.pack("<h", 20) * 320
+        level = QuietInput(.012, True)
+        preroll = [bytes(640)] * 5 + [quiet] * 5
+        level.calibrate(preroll)
+        level.activate(preroll)
+        boosted = level.amplify(quiet)
+        self.assertGreater(rms(boosted), rms(quiet) * 10)
+        self.assertTrue(voiced(boosted, level.speech_threshold()))
+        self.assertFalse(voiced(quiet, .012))
+
+    def test_ordinary_speech_keeps_default_quiet_threshold(self):
+        from streaming_guard import QuietInput
+        loud = struct.pack("<h", 3000) * 320
+        level = QuietInput(.012, True)
+        level.calibrate([bytes(640)] * 5 + [loud] * 5)
+        self.assertEqual(level.threshold, .012)
+        self.assertFalse(voiced(struct.pack("<h", 40) * 320, level.threshold))

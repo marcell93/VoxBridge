@@ -13,14 +13,20 @@ endpoint/EOF. Synthesis does not hold up capture.
 
 ## Run from the repo root
 
-Install the optional dependency and set the API key **in your shell** (never
-commit a key or put it in TOML; use a repository Actions secret for CI).
+Install the optional dependency. Copy `.env.example` to `.env`, fill in
+`SONIOX_API_KEY` (and `GROQ_API_KEY` if guarded recovery is on), then set
+`VOXBRIDGE_ALLOW_CLOUD=1`. Never commit `.env` or put keys in TOML.
 The regular Piper setup from [CLOUD.md](CLOUD.md) is still required.
+Hourly spend estimates: [COSTS.md](COSTS.md).
 
 ```powershell
 python -m pip install websockets==16.0
-# Set SONIOX_API_KEY securely in this terminal/environment before running:
-python scripts/streaming_gateway.py --allow-cloud
+# .env: SONIOX_API_KEY, VOXBRIDGE_ALLOW_CLOUD=1, VOXBRIDGE_SPEECH=soniox
+# Guarded recovery also needs GROQ_API_KEY and the Groq gateway on :8084.
+python scripts/cloud_http_server.py --stt groq
+python scripts/streaming_gateway.py
+# Equivalent explicit flags:
+# python scripts/streaming_gateway.py --allow-cloud --fallback-groq --context software --quiet-input
 # In a separate terminal with the Piper server running:
 cargo run -- init-config --profile streaming --path voxbridge-streaming.toml
 # Edit device names in voxbridge-streaming.toml before running:
@@ -41,7 +47,10 @@ streaming profile as well. Local batch and Groq configs still work.
   Trusted local machine only: other processes on the machine can access the
   loopback gateway while it is running. Close it when done.
 * Continuous active audio (including silence) is sent to Soniox and can be
-  billable for the full connection duration. No cloud stream when processing
+  billable for the full connection duration. Public real-time translation
+  pricing is about USD 0.18 per stream hour; see [COSTS.md](COSTS.md).
+  Guarded mode (`VOXBRIDGE_SONIOX_GUARD=1`) bills per turn instead.
+  No cloud stream when processing
   is disabled. Echo-blocked samples are replaced with zeroed PCM. Turning off
   master cancels pending stream and synthesis; PCM already delivered to the
   existing playback device may still play out. No blind reconnect/fallback;
@@ -128,19 +137,31 @@ Two independently selectable options:
 
 * `--profile tuned` biases the known source language more strongly, uses
   a more conservative 800 ms maximum endpoint delay (override with
-  `--endpoint-ms 500..3000`), and generic workplace/Rioplatense context.
-  Select `--context software` for a broad IT glossary; do not force a
-  software glossary on unrelated conversations. This is a provider hint,
-  not rewriting or replacing words in transcripts. `--profile baseline`
-  retains the previous Soniox settings for comparisons.
+  `--endpoint-ms 500..3000`), waits through fillers with
+  `endpoint_sensitivity=-0.3`, and generic workplace/Rioplatense context,
+  including a short spoken-language `text` hint. Select `--context software`
+  (or `VOXBRIDGE_SONIOX_CONTEXT=software`) for a broad IT glossary and
+  translation pairs such as `jueves de mañana` → `Thursday morning` and
+  Rioplatense imperatives such as `compartí la pantalla` → `share the screen`.
+  Everyday words such as `screen`/`pantalla` are left out of `terms` so they
+  do not bias unrelated speech. Do not force a software glossary on unrelated
+  conversations. This is a provider hint, not rewriting or replacing words
+  in transcripts. `--profile baseline` retains the previous Soniox settings
+  for comparisons.
 * `--fallback-groq` explicitly opts into bounded local turn detection
   (200 ms preroll, 100 ms voice in that window, 600 ms pause, configurable
   RMS threshold default .012), a Soniox connection per local turn, and
   a confidence gate for final endpoints. Source-token confidence is
   weighted by alphanumeric character count. The default .70 threshold
-  is experimental and configurable (`--min-confidence`). Provisional
-  tokens remain captions. Accepted endpoints can play before the local
-  turn ends; no speech is emitted on an uncertain endpoint.
+  is experimental and configurable (`--min-confidence`). The gate also
+  rejects a longer translation that mostly copies the source words, and
+  rejects a Rioplatense imperative such as `compartí` that was translated
+  as English past tense (`I shared`).
+  Provisional tokens remain captions. Accepted endpoints can play before the local
+  turn ends; no speech is emitted on an uncertain endpoint. With
+  `--quiet-input`, turn continuation is judged on the boosted signal, gain
+  can rise up to 128x, and the local pause is at least 1400 ms, so
+  low-volume conversation is not split into fragments.
 
 Start the existing Groq gateway **separately** with GROQ_API_KEY and explicit
 cloud opt-in, as well as Piper. Then start the Soniox gateway with its key:
@@ -154,8 +175,9 @@ python scripts/streaming_gateway.py --allow-cloud --profile tuned --context soft
 The guard retains at most 25 seconds of PCM in RAM per turn (no disk writes).
 If there is no valid translation or the gate rejects the first endpoint,
 it may transcribe and translate the complete local turn using the local
-Groq gateway on 127.0.0.1:8084. There is at most one fallback per local turn,
-a four-second deadline, and no automatic retry. If ANY translated speech
+Groq gateway on 127.0.0.1:8084. If Whisper is rate-limited or empty, the
+guard translates the rejected Soniox transcript instead of dropping the turn. There is at most one fallback per local turn,
+a ten-second deadline, and no automatic retry. If ANY translated speech
 was already emitted, the guard never replays the whole turn; it warns and
 omits the uncertain tail instead. This makes deduplication conservative:
 high-confidence semantic errors are still possible and warnings are
@@ -409,3 +431,39 @@ retest supports using quiet input for low-volume signals; it does not establish
 how it behaves with a real room noise floor or two overlapping speakers. Verify
 with live microphones, both directions, physical headphone/virtual-cable
 playback, and a larger set of spontaneous human conversations before promotion.
+
+## Local human/TTS retest (December 2026)
+
+A 38-clip local replay (3.61 min) used FLEURS read speech, public
+LATAM Argentina conversation turns, and Windows TTS. Conversation labels in
+that dataset did not match the sliced audio, so those turns were scored
+against a Groq transcript of the same WAV.
+
+What VoxBridge could change: quiet conversation frames sat near the adapted
+VAD floor, so a 600 ms hangover split one utterance into several Groq
+recoveries; a software glossary that included everyday words could pull
+unrelated English toward IT vocabulary; Rioplatense `compartí la pantalla`
+was translated as a past statement. Guarded quiet-input now continues a turn
+on the amplified signal, waits longer before closing a quiet turn, rejects
+that voseo/past mismatch, and can recover by translating the Soniox
+transcript when Whisper is unavailable.
+
+What still depends on Soniox (or Groq recovery): high-confidence ASR
+hallucinations, names, disfluencies, and meaning errors that arrive with
+confidence above the gate. Context and glossary are hints, not a guarantee.
+
+| Group | Baseline | After VoxBridge tuning |
+|---|---:|---:|
+| Complete clips | 38/38 | 38/38 |
+| FLEURS ES WER | 3.97% | 3.97% |
+| FLEURS EN WER | 14.52% | 11.29% |
+| TTS WER | 4.92% | 4.92% |
+| Conversation vs Groq mean clip WER | 18.97% | 18.69% |
+| p50 first audio after clip | -65 ms | 265 ms |
+
+Useful local fixes: `compartí la pantalla` recovered to “Share the screen,
+please.”; `invertiste` recovered to “invest”; quiet `conv-ar-01` went from
+fragmented recovery to a single turn. Remaining model errors include
+`Lakkha Singh` → “lock a sync…”, `operaste` → “operate”, and clipped
+Rioplatense conversation openings.
+

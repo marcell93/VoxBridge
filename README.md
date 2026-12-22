@@ -30,6 +30,11 @@ and WER by 75% compared with the local CPU stack. New configs use the hybrid
 profile; existing configs are untouched. Use `init-config --profile local` for
 the free/offline stack, or `--profile dummy` for routing tests.
 
+For the lowest conversational latency, use the [Soniox streaming profile](docs/STREAMING.md)
+(`init-config --profile streaming`) with `VOXBRIDGE_ALLOW_CLOUD=1` in `.env`.
+Guarded Groq recovery is the quality path while Soniox error rate is still
+being reduced. Estimated API spend for one hour of talk: [docs/COSTS.md](docs/COSTS.md).
+
 [Measure latency and speech accuracy](docs/PERFORMANCE.md) on the same Spanish
 recordings across model changes, or run the hardware-free audio benchmark
 with `cargo run --locked --release --no-default-features --example bench_audio`.
@@ -262,3 +267,4 @@ Licensed under either of:
 at your option.
 
 Experimental live Soniox streaming profile and A/B test: [docs/STREAMING.md](docs/STREAMING.md).
+Cloud API cost estimates: [docs/COSTS.md](docs/COSTS.md).
