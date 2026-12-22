@@ -435,7 +435,7 @@ fn drain_and_resample(
     Ok(())
 }
 
-fn build_resampler(from_hz: u32, to_hz: u32) -> Result<SincFixedIn<f32>> {
+pub(crate) fn build_resampler(from_hz: u32, to_hz: u32) -> Result<SincFixedIn<f32>> {
     if from_hz == 0 || to_hz == 0 {
         bail!("invalid sample rates: {from_hz} -> {to_hz}");
     }
@@ -458,7 +458,7 @@ fn build_resampler(from_hz: u32, to_hz: u32) -> Result<SincFixedIn<f32>> {
     .context("failed to create rubato resampler")
 }
 
-fn resample_mono(
+pub(crate) fn resample_mono(
     resampler: &mut SincFixedIn<f32>,
     input: &[f32],
     from_hz: u32,

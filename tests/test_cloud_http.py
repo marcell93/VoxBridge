@@ -147,21 +147,36 @@ class CloudTests(unittest.TestCase):
             self.assertEqual(self.requests, [])
 
     def test_errors_are_sanitized_and_not_retried(self):
-        with self.service() as client:
-            for reply, status in [
+        for reply, status in [
                 (httpx.Response(401, text="secret provider body"), 502),
                 (httpx.Response(429, text="secret provider body"), 503),
                 (httpx.Response(302, headers={"Location": "https://evil.test"}), 502),
                 (httpx.ReadTimeout("secret provider body"), 504),
                 (httpx.Response(200, json={"text": 123}), 502),
                 (httpx.Response(200, text="invalid json"), 502),
-            ]:
+        ]:
+            with self.service() as client:
                 self.reply = reply
                 before = len(self.requests)
                 result = self.post_audio(client)
                 self.assertEqual(result.status_code, status)
                 self.assertNotIn("secret", result.text)
                 self.assertEqual(len(self.requests), before + 1)
+
+    def test_stt_and_mt_rate_limits_are_independent_and_not_retried(self):
+        self.reply = httpx.Response(429, headers={"Retry-After": "60"})
+        with self.service() as client:
+            self.assertEqual(self.post_audio(client).status_code, 503)
+            self.assertEqual(len(self.requests), 1)
+            self.assertIn("cooldown", self.post_audio(client).json()["detail"])
+            self.assertEqual(len(self.requests), 1)
+            self.reply = None
+            self.assertEqual(self.post_mt(client).status_code, 200)
+            self.assertEqual(len(self.requests), 2)
+            self.reply = httpx.Response(429)
+            self.assertEqual(self.post_mt(client).status_code, 503)
+            self.assertIn("cooldown", self.post_mt(client).json()["detail"])
+            self.assertEqual(len(self.requests), 3)
 
     def test_translation_rejects_truncation(self):
         self.reply = httpx.Response(200, json={"choices": [{"message": {

@@ -122,6 +122,7 @@ impl TextToSpeech for PiperTts {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn piper binary `{}`", self.bin))?;
 
@@ -440,6 +441,47 @@ mod tests {
         assert!(frames.finish().is_err());
         let mut frames = PcmFrames::new(16000).unwrap();
         assert!(frames.ingest(&[0, 0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn pcm_stream_survives_200_deterministic_network_fragmentations() {
+        let expected: Vec<Vec<u8>> = (1..=32)
+            .map(|n| (0..n * 2).map(|i| (i * 17 + n) as u8).collect())
+            .collect();
+        let mut wire = Vec::new();
+        for frame in &expected {
+            wire.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            wire.extend_from_slice(frame);
+        }
+        wire.extend_from_slice(&0u32.to_le_bytes());
+        for seed in 1..=200u32 {
+            let mut state = seed;
+            let mut offset = 0;
+            let mut parser = PcmFrames::new(16000).unwrap();
+            let mut decoded = Vec::new();
+            while offset < wire.len() {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let end = (offset + 1 + (state % 97) as usize).min(wire.len());
+                decoded.extend(parser.ingest(&wire[offset..end]).unwrap());
+                offset = end;
+            }
+            parser.finish().unwrap();
+            assert_eq!(decoded, expected, "fragmentation seed {seed}");
+        }
+    }
+
+    #[test]
+    fn pcm_stream_rejects_oversized_frames_invalid_rates_and_post_eof_data() {
+        assert!(PcmFrames::new(7999).is_err());
+        assert!(PcmFrames::new(48001).is_err());
+        let mut parser = PcmFrames::new(8000).unwrap();
+        assert!(parser.ingest(&480002u32.to_le_bytes()).is_err());
+        let mut parser = PcmFrames::new(16000).unwrap();
+        parser.ingest(&[2, 0, 0, 0, 1, 0, 0, 0, 0, 0]).unwrap();
+        assert!(parser.ingest(&[1]).is_err());
+        let mut parser = PcmFrames::new(16000).unwrap();
+        parser.ingest(&[0, 0, 0, 0]).unwrap();
+        assert!(parser.finish().is_err());
     }
 
     #[tokio::test]

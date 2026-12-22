@@ -5,6 +5,7 @@ pub mod devices;
 pub mod dsp;
 pub mod frame_buf;
 pub mod mixer;
+pub(crate) mod live_playback;
 pub mod windows_routing;
 
 pub use bridge::{play_test_tone, AudioBridge, BridgeHandles, CapturedChunk};

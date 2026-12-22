@@ -209,6 +209,15 @@ pub struct PipelineLimits {
     /// Minimum spacing between partial STT calls (ms).
     #[serde(default = "default_partial_interval_ms")]
     pub partial_interval_ms: u32,
+    /// Maximum predicted age of unstarted streaming speech; 0 keeps all speech.
+    #[serde(default)]
+    pub streaming_max_playout_ms: u32,
+    /// Experimental separate original/translated device playback.
+    #[serde(default)]
+    pub streaming_live_playback: bool,
+    /// Experimental interrupt-on-voice with independently isolated audio routes.
+    #[serde(default)]
+    pub streaming_barge_in: bool,
 }
 
 fn default_min_utterance_ms() -> u32 {
@@ -230,6 +239,9 @@ impl Default for PipelineLimits {
             max_utterance_ms: default_max_utterance_ms(),
             partial_transcripts: true,
             partial_interval_ms: default_partial_interval_ms(),
+            streaming_max_playout_ms: 0,
+            streaming_live_playback: false,
+            streaming_barge_in: false,
         }
     }
 }
@@ -391,6 +403,11 @@ impl Config {
         if self.pipeline.max_utterance_ms < self.pipeline.min_utterance_ms {
             bail!("pipeline.max_utterance_ms must be >= min_utterance_ms");
         }
+        if self.pipeline.streaming_max_playout_ms != 0
+            && !(800..=10_000).contains(&self.pipeline.streaming_max_playout_ms)
+        {
+            bail!("pipeline.streaming_max_playout_ms must be zero or 800..=10000");
+        }
         if self.pipeline.partial_interval_ms == 0 {
             bail!("pipeline.partial_interval_ms must be > 0");
         }
@@ -406,6 +423,12 @@ impl Config {
 
         if (self.providers.stt == "soniox") != (self.providers.translator == "streaming") {
             bail!("soniox STT and streaming translation must be configured together");
+        }
+        if self.pipeline.streaming_live_playback && self.providers.stt != "soniox" {
+            bail!("streaming_live_playback requires the streaming provider");
+        }
+        if self.pipeline.streaming_barge_in && (!self.pipeline.streaming_live_playback || self.echo_gate.enabled) {
+            bail!("streaming_barge_in requires streaming_live_playback and echo_gate.enabled=false; use isolated audio routes");
         }
         if self.providers.stt == "soniox" {
             let pair = (self.languages.source.as_str(), self.languages.target.as_str());
@@ -499,6 +522,31 @@ mod tests {
         let mut invalid = config;
         invalid.languages.target = "fr".into();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn interrupt_mode_requires_separate_playback_and_isolated_routes() {
+        let mut config = Config::parse_toml(include_str!("../configs/streaming-cpu.toml")).unwrap();
+        assert!(!config.pipeline.streaming_live_playback);
+        assert!(!config.pipeline.streaming_barge_in);
+        config.pipeline.streaming_barge_in = true;
+        assert!(config.validate().is_err());
+        config.pipeline.streaming_live_playback = true;
+        assert!(config.validate().is_err());
+        config.echo_gate.enabled = false;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn streaming_playout_budget_is_opt_in_and_validated() {
+        let mut config = Config::default();
+        assert_eq!(config.pipeline.streaming_max_playout_ms, 0);
+        config.pipeline.streaming_max_playout_ms = 2000;
+        assert!(config.validate().is_ok());
+        config.pipeline.streaming_max_playout_ms = 1;
+        assert!(config.validate().is_err());
+        config.pipeline.streaming_max_playout_ms = 10_001;
+        assert!(config.validate().is_err());
     }
 
     #[test]

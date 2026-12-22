@@ -42,7 +42,7 @@ enum Commands {
         /// Output path for the example config.
         #[arg(long, default_value = "voxbridge.toml")]
         path: PathBuf,
-        /// Choose Groq hybrid, experimental Soniox streaming, local CPU, or dummy routing.
+        /// Choose Groq hybrid, experimental streaming/streaming-fluid, local CPU, or dummy routing.
         #[arg(long, value_enum, default_value_t = ConfigProfile::Hybrid)]
         profile: ConfigProfile,
     },
@@ -120,6 +120,7 @@ enum Commands {
 enum ConfigProfile {
     Hybrid,
     Streaming,
+    StreamingFluid,
     Local,
     Dummy,
 }
@@ -243,6 +244,7 @@ fn cmd_init_config(path: PathBuf, profile: ConfigProfile) -> Result<()> {
     let contents = match profile {
         ConfigProfile::Hybrid => include_str!("../configs/hybrid-cpu.toml").to_owned(),
         ConfigProfile::Streaming => include_str!("../configs/streaming-cpu.toml").to_owned(),
+        ConfigProfile::StreamingFluid => include_str!("../configs/streaming-fluid.toml").to_owned(),
         ConfigProfile::Local => include_str!("../configs/local-cpu.toml").to_owned(),
         ConfigProfile::Dummy => Config::default().to_toml_string()?,
     };
@@ -265,6 +267,10 @@ fn cmd_init_config(path: PathBuf, profile: ConfigProfile) -> Result<()> {
         println!("Cloud speech is opt-in: set GROQ_API_KEY in the gateway terminal and start");
         println!("  python scripts/cloud_http_server.py --allow-cloud --stt groq");
         println!("Start local Piper too. See docs/CLOUD.md. Use --profile local to stay offline.");
+    } else if profile == ConfigProfile::StreamingFluid {
+        println!("Experimental fluid streaming: start the guarded Soniox and Groq gateways");
+        println!("  python scripts/streaming_gateway.py --allow-cloud --fallback-groq --quiet-input --fluid-turns");
+        println!("Start modern bilingual Piper. Barge-in stays off until audio isolation is verified. See docs/CONVERSATION_FLUENCY.md.");
     } else if profile == ConfigProfile::Streaming {
         println!("Experimental cloud streaming: set SONIOX_API_KEY in the gateway terminal and start");
         println!("  python scripts/streaming_gateway.py --allow-cloud");
@@ -313,6 +319,20 @@ mod init_config_tests {
         let old = std::fs::read(&path).unwrap();
         assert!(cmd_init_config(path.clone(), ConfigProfile::Local).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn fluid_profile_is_explicit_and_echo_safe() {
+        let cli = Cli::try_parse_from(["voxbridge", "init-config", "--profile", "streaming-fluid"]).unwrap();
+        assert!(matches!(cli.command, Commands::InitConfig { profile: ConfigProfile::StreamingFluid, .. }));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fluid.toml");
+        cmd_init_config(path.clone(), ConfigProfile::StreamingFluid).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(config.pipeline.streaming_live_playback);
+        assert_eq!(config.providers.tts, "http-stream");
+        assert!(!config.pipeline.streaming_barge_in);
+        assert!(config.echo_gate.enabled);
     }
 
     #[test]

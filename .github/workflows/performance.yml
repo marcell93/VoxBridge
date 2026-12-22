@@ -58,3 +58,15 @@ jobs:
           path: |
             candidate.json
             base.json
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test Windows audio and pipeline code without physical devices
+        run: cargo test --locked --no-default-features
+      - name: Check default GUI and all targets on Windows
+        run: cargo check --locked --all-targets

@@ -1,6 +1,7 @@
 //! Bidirectional bridge session: wires audio devices to isolated pipelines.
 
 use crate::audio::bridge::CAPTURE_QUEUE_LEN;
+use crate::audio::live_playback::{start_live_playback, PlaybackControl, SpeechPacket};
 use crate::audio::mixer::spawn_ducking_mixer;
 use crate::audio::{AudioBridge, CapturedChunk};
 use crate::config::Config;
@@ -38,6 +39,16 @@ impl SessionMode {
     }
 }
 
+// Stop already-started device feeders if a later initialization step fails.
+struct StartupGuard(Option<Arc<AtomicBool>>);
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if let Some(running) = self.0.take() {
+            running.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Running bridge: holds streams/workers until dropped or stopped.
 pub struct BridgeSession {
     running: Arc<AtomicBool>,
@@ -65,6 +76,7 @@ impl BridgeSession {
     /// Start outbound and/or inbound pipelines according to `mode`.
     pub fn start(config: Config, mode: SessionMode, controls: FeatureControls) -> Result<Self> {
         let running = Arc::new(AtomicBool::new(true));
+        let mut startup = StartupGuard(Some(running.clone()));
         let (events_tx, _) = broadcast::channel::<PipelineEvent>(128);
         let notes = Arc::new(Mutex::new(NotesJournal::default()));
 
@@ -107,9 +119,12 @@ impl BridgeSession {
             ));
         }
 
+        let live = config.pipeline.streaming_live_playback && config.providers.stt == "soniox";
+        let outbound_playback = PlaybackControl::new(controls.clone());
+        let inbound_playback = PlaybackControl::new(controls.clone());
+
         if mode.outbound() {
             let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(CAPTURE_QUEUE_LEN);
-            let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>(8);
 
             let cap = AudioBridge::start_capture(
                 config.audio.input_device.as_deref(),
@@ -120,33 +135,58 @@ impl BridgeSession {
             .context("failed to start outbound capture (physical mic)")?;
             streams.push(cap);
 
-            let play = AudioBridge::playback(
-                config.audio.virtual_mic_output.as_deref(),
-                config.audio.ring_capacity,
-                pcm_rx,
-                Arc::clone(&running),
-                config.audio.mic_passthrough,
-            )
-            .context("failed to start outbound playback (virtual mic)")?;
-            streams.push(play);
+            if live {
+                let (tx, rx) = mpsc::channel::<SpeechPacket>(8);
+                let play = start_live_playback(
+                    config.audio.virtual_mic_output.as_deref(),
+                    None,
+                    rx,
+                    Arc::clone(&running),
+                    outbound_playback.clone(),
+                    config.ducking.clone(),
+                )
+                .context("failed to start live outbound playback")?;
+                streams.push(play);
+                workers.push(crate::pipeline::streaming::spawn_live_streaming_worker(
+                    PipelineDirection::Outbound,
+                    config.clone(),
+                    chunk_rx,
+                    None,
+                    tx,
+                    outbound_playback.clone(),
+                    mode.inbound().then(|| inbound_playback.clone()),
+                    events_tx.clone(),
+                    echo_gate.clone(),
+                    controls.clone(),
+                ));
+            } else {
+                let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>(8);
+                let play = AudioBridge::playback(
+                    config.audio.virtual_mic_output.as_deref(),
+                    config.audio.ring_capacity,
+                    pcm_rx,
+                    Arc::clone(&running),
+                    config.audio.mic_passthrough,
+                )
+                .context("failed to start outbound playback (virtual mic)")?;
+                streams.push(play);
 
-            workers.push(spawn_pipeline_worker(
-                PipelineDirection::Outbound,
-                config.clone(),
-                chunk_rx,
-                pcm_tx,
-                events_tx.clone(),
-                echo_gate.clone(),
-                controls.clone(),
-            ));
+                workers.push(spawn_pipeline_worker(
+                    PipelineDirection::Outbound,
+                    config.clone(),
+                    chunk_rx,
+                    pcm_tx,
+                    events_tx.clone(),
+                    echo_gate.clone(),
+                    controls.clone(),
+                ));
+            }
             tracing::info!("outbound pipeline started (physical mic → virtual mic)");
         }
 
         if mode.inbound() {
             let (chunk_tx, chunk_rx) = mpsc::channel::<CapturedChunk>(CAPTURE_QUEUE_LEN);
             let (original_tx, original_rx) = mpsc::channel::<Vec<f32>>(CAPTURE_QUEUE_LEN);
-            let (tts_tx, tts_rx) = mpsc::channel::<Vec<f32>>(8);
-            let (mixed_tx, mixed_rx) = mpsc::channel::<Vec<f32>>(16);
 
             let cap = AudioBridge::start_capture(
                 config.audio.virtual_cable_input.as_deref(),
@@ -157,36 +197,65 @@ impl BridgeSession {
             .context("failed to start inbound capture (virtual cable)")?;
             streams.push(cap);
 
-            let play = AudioBridge::playback(
-                config.audio.output_device.as_deref(),
-                config.audio.ring_capacity,
-                mixed_rx,
-                Arc::clone(&running),
-                true,
-            )
-            .context("failed to start inbound playback (headphones)")?;
-            streams.push(play);
+            if live {
+                let (tx, rx) = mpsc::channel::<SpeechPacket>(8);
+                let play = start_live_playback(
+                    config.audio.output_device.as_deref(),
+                    Some(original_rx),
+                    rx,
+                    Arc::clone(&running),
+                    inbound_playback.clone(),
+                    config.ducking.clone(),
+                )
+                .context("failed to start live inbound playback")?;
+                streams.push(play);
+                workers.push(crate::pipeline::streaming::spawn_live_streaming_worker(
+                    PipelineDirection::Inbound,
+                    config.clone(),
+                    chunk_rx,
+                    Some(original_tx),
+                    tx,
+                    inbound_playback.clone(),
+                    mode.outbound().then(|| outbound_playback.clone()),
+                    events_tx.clone(),
+                    echo_gate.clone(),
+                    controls.clone(),
+                ));
+            } else {
+                let (tts_tx, tts_rx) = mpsc::channel::<Vec<f32>>(8);
+                let (mixed_tx, mixed_rx) = mpsc::channel::<Vec<f32>>(16);
+                let play = AudioBridge::playback(
+                    config.audio.output_device.as_deref(),
+                    config.audio.ring_capacity,
+                    mixed_rx,
+                    Arc::clone(&running),
+                    true,
+                )
+                .context("failed to start inbound playback (headphones)")?;
+                streams.push(play);
 
-            workers.push(spawn_ducking_mixer(
-                config.ducking.clone(),
-                original_rx,
-                tts_rx,
-                mixed_tx,
-            ));
+                workers.push(spawn_ducking_mixer(
+                    config.ducking.clone(),
+                    original_rx,
+                    tts_rx,
+                    mixed_tx,
+                ));
 
-            workers.push(spawn_inbound_pipeline_worker(
-                config.clone(),
-                chunk_rx,
-                original_tx,
-                tts_tx,
-                events_tx.clone(),
-                echo_gate.clone(),
-                controls.clone(),
-            ));
+                workers.push(spawn_inbound_pipeline_worker(
+                    config.clone(),
+                    chunk_rx,
+                    original_tx,
+                    tts_tx,
+                    events_tx.clone(),
+                    echo_gate.clone(),
+                    controls.clone(),
+                ));
+            }
             tracing::info!("inbound pipeline started (virtual cable → ducking mixer → headphones)");
         }
 
         // Engine starts armed; GUI/CLI may flip master on immediately.
+        startup.0.take();
         Ok(Self {
             running,
             _streams: streams,

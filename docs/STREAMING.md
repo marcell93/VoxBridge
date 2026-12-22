@@ -467,3 +467,11 @@ fragmented recovery to a single turn. Remaining model errors include
 `Lakkha Singh` → “lock a sync…”, `operaste` → “operate”, and clipped
 Rioplatense conversation openings.
 
+
+## Experimental fluid playback and interruption handling
+
+The separate `streaming-fluid` init-config profile enables the framed Piper
+PCM endpoint, independent device playback and a bounded predicted playout age.
+It does not enable barge-in by default. For the precise setup, gateway
+capabilities, safety constraints for isolated audio routes and the new
+device-callback timing metrics, see [Conversation fluency](CONVERSATION_FLUENCY.md#follow-up-interruption-aware-playback-and-long-sessions).

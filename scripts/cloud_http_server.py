@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from load_env import cloud_opt_in, load_repo_env
+from provider_cooldown import RateLimitCooldown
 
 GROQ = "https://api.groq.com/openai/v1"
 DEEPGRAM = "https://api.deepgram.com/v1/listen"
@@ -53,9 +54,11 @@ def audio_seconds(raw: bytes) -> float:
         raise HTTPException(400, "expected complete mono 16 kHz PCM16 WAV (up to 30 s)") from None
 
 
-def upstream_json(client: httpx.Client, url: str, **kwargs):
+def upstream_json(client: httpx.Client, url: str, *, cooldown: RateLimitCooldown, **kwargs):
     # No automatic retries: stale speech or duplicated billing is worse than
     # a visible failed turn. Never return an upstream body or exception string.
+    if cooldown.active():
+        raise HTTPException(503, "cloud rate-limit cooldown")
     try:
         response = client.post(url, **kwargs)
         response.raise_for_status()
@@ -70,6 +73,7 @@ def upstream_json(client: httpx.Client, url: str, **kwargs):
         if status in (401, 403):
             detail = "cloud credentials rejected"
         elif status == 429:
+            cooldown.trip(exc.response.headers.get("Retry-After"))
             detail = "cloud rate limit reached"
         else:
             detail = f"cloud provider returned HTTP {status}"
@@ -89,6 +93,10 @@ def create_app(stt: str, mt: str, *, allow_cloud: bool = False, transport=None):
         raise ValueError("set GROQ_API_KEY in your environment")
     if stt == "deepgram" and not deepgram_key:
         raise ValueError("set DEEPGRAM_API_KEY in your environment")
+
+    # STT and MT can have separate quotas; a transcription limit must not
+    # disable translation-only recovery, or vice versa. Shared across clients.
+    stt_cooldown, mt_cooldown = RateLimitCooldown(), RateLimitCooldown()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -131,7 +139,7 @@ def create_app(stt: str, mt: str, *, allow_cloud: bool = False, transport=None):
         client = app.state.client
         if stt.startswith("groq"):
             result = upstream_json(
-                client, GROQ + "/audio/transcriptions",
+                client, GROQ + "/audio/transcriptions", cooldown=stt_cooldown,
                 headers={"Authorization": "Bearer " + groq_key},
                 files={"file": ("audio.wav", raw, "audio/wav")},
                 data={"model": STT_MODELS[stt], "language": language,
@@ -140,7 +148,7 @@ def create_app(stt: str, mt: str, *, allow_cloud: bool = False, transport=None):
             billed_seconds = max(10., duration)
         else:
             result = upstream_json(
-                client, DEEPGRAM, headers={"Authorization": "Token " + deepgram_key,
+                client, DEEPGRAM, cooldown=stt_cooldown, headers={"Authorization": "Token " + deepgram_key,
                                           "Content-Type": "audio/wav"},
                 params={"model": STT_MODELS[stt], "language": language,
                         "smart_format": "true"}, content=raw)
@@ -171,7 +179,7 @@ def create_app(stt: str, mt: str, *, allow_cloud: bool = False, transport=None):
                   "such as compartí, mandá or pasame are commands, not past tense. "
                   "Output only the translation.")
         result = upstream_json(
-            app.state.client, GROQ + "/chat/completions",
+            app.state.client, GROQ + "/chat/completions", cooldown=mt_cooldown,
             headers={"Authorization": "Bearer " + groq_key},
             json={"model": MT_MODEL, "messages": [{"role": "system", "content": prompt},
                     {"role": "user", "content": text}], "temperature": 0,
