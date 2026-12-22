@@ -176,3 +176,60 @@ Agent shows a useful recognition-quality signal but its median was about 4.8x
 the Soniox matched latency; regular shows little recognition benefit here.
 Preserve Soniox on the fast path, investigate Agent for quality-sensitive/noisy
 speech with persistent connections, and keep the stable default unchanged.
+
+### Direction-specific signal and MT follow-up
+
+In the 22 Agent-matched samples, the ES source subset (n=10) had 7.30% WER
+for **both** providers (Soniox p50/p95 -25/486 ms; Agent 437/1893 ms). On EN
+source (n=12), Soniox WER was 10.07% vs Agent 4.32%, with p50/p95 109/581 vs
+577/1665 ms. On the 10 human read-speech samples within that subset, WER was
+7.51% vs 3.76%; synthetic WER was 12.70% for both. These small,
+rate-limit-selected groups are hypotheses, not generalizable estimates.
+An asymmetric mode (prioritize Soniox outbound ES→EN, test Agent inbound
+EN→ES on accurate English) is worth evaluating rather than substituting
+the whole pipeline by default.
+
+Manual inspection also showed some Groq translations from the AssemblyAI
+POC adding labels or changing a statement of need into a command. The POC
+had not used the stable gateway's deterministic, low-reasoning MT options.
+The follow-up tightens the system prompt (only translated speech, preserve
+speaker intent, numbers and names), sets temperature 0, low reasoning and
+a bounded output, and rejects non-final/incomplete replies. Unit tests check
+the exact outbound payload and rejection behavior using a mock transport.
+The prior paid measurements were taken **before** this change and do not
+prove its latency or semantic effect. A separate paired MT test is needed
+before claiming a speedup.
+
+### Paced AssemblyAI diagnostic completed
+
+[Run 51092671032](https://github.com/marcell93/VoxBridge/actions/runs/51092671032)
+completed the eight matched clips with both models (16 starts) after the
+initial comparison finished. Pacing removed the AssemblyAI connection
+rejections: both models delivered source transcripts for all eight clips.
+A new bottleneck appeared: Groq MT returned HTTP 429 on 13 of the 16 tested
+pipelines (some clips had multiple final turns). These are translation
+quota/rate failures, not AssemblyAI STT failures. No further paid runs
+were triggered.
+
+| Route (same eight clips) | STT present | Full audio | Raw ASR WER |
+|---|---:|---:|---:|
+| Soniox (prior matched results) | 8/8 | 8/8 | 6.31% |
+| AssemblyAI Agent | 8/8 | 1/8 | 7.21% |
+| AssemblyAI Realtime | 8/8 | 2/8 | 10.81% |
+
+The small diagnostic does not reproduce the Agent quality advantage from
+the earlier successful subset. It does verify that paced starts avoid the
+observed AssemblyAI session limit, and reveals the separate Groq MT quota.
+Do not rank speech-to-speech latency from only one or two successful
+translations. A production pipeline needs explicit distinction between ASR
+success, MT throttling, TTS success and end-to-end completion. Prefer persistent
+streams and fewer API calls, and stop retries when a provider returns a quota
+error; evaluate native AssemblyAI LLM Gateway separately if the account allows
+it, rather than silently switching paid providers.
+
+The targeted MT prompt follow-up passed GitHub Actions
+[51093010280](https://github.com/marcell93/VoxBridge/actions/runs/51093010280):
+86 Python tests and 64 Rust tests passed. Its real API benefit remains
+unmeasured because both paid experiments ran against the earlier MT prompt.
+No profile/default changed, no API key was retrieved, and both paid labels
+were removed.
