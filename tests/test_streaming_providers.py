@@ -1,0 +1,49 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from ci_streaming_providers import MODES, aggregate, select
+
+
+def corpus():
+    rows = []
+    for source in ("es", "en"):
+        for origin, condition, count in (("FLEURS", "original", 400),
+                                           ("synthetic", "clean", 60),
+                                           ("synthetic", "quiet", 20),
+                                           ("synthetic", "noise-15db", 20)):
+            for i in range(count):
+                cid = f"{source}-{origin}-{condition}-{i}"
+                rows.append(dict(id=cid, sha256=cid, source=source, origin=origin,
+                                 condition=condition, duration_ms=5000))
+    return rows
+
+
+class ProviderSelectionTests(unittest.TestCase):
+    def test_balanced_deterministic_paired_selection(self):
+        selected = select(corpus())
+        self.assertEqual(selected, select(list(reversed(corpus()))))
+        self.assertEqual(len(selected), 80)
+        self.assertEqual(len({r["id"] for r in selected}), 80)
+        for shard in range(4):
+            rows = [r for r in selected if r["provider_shard"] == shard]
+            self.assertEqual(len(rows), 20)
+            for source in ("es", "en"):
+                for origin in ("FLEURS", "synthetic"):
+                    self.assertEqual(sum(r["source"] == source and r["origin"] == origin
+                                         for r in rows), 5)
+        self.assertEqual(len(MODES), 3)
+
+    def test_reject_missing_corpus(self):
+        with self.assertRaises(ValueError):
+            select(corpus()[:-1])
+
+    def test_aggregate_rejects_absent_results(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            (folder / "manifest.json").write_text(json.dumps(corpus()))
+            with self.assertRaises(ValueError):
+                aggregate(folder, folder)
