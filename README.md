@@ -34,6 +34,8 @@ For the lowest conversational latency, use the [Soniox streaming profile](docs/S
 (`init-config --profile streaming`) with `VOXBRIDGE_ALLOW_CLOUD=1` in `.env`.
 Guarded Groq recovery is the quality path while Soniox error rate is still
 being reduced. Estimated API spend for one hour of talk: [docs/COSTS.md](docs/COSTS.md).
+An [AssemblyAI streaming POC](docs/ASSEMBLYAI_POC.md) (port 8086) reuses the same
+loopback protocol for A/B tests.
 
 [Measure latency and speech accuracy](docs/PERFORMANCE.md) on the same Spanish
 recordings across model changes, or run the hardware-free audio benchmark

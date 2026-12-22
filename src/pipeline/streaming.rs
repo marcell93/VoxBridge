@@ -23,7 +23,7 @@ use tokio::{
     sync::{broadcast, mpsc},
 };
 
-const GATEWAY: &str = "127.0.0.1:8085";
+const DEFAULT_GATEWAY_PORT: u16 = 8085;
 const MAX_CAPTURE_BACKLOG: usize = 25; // 500 ms
 const MAX_FRAME: usize = 3200; // 200 ms
 const SPEECH_QUEUE: usize = 4;
@@ -33,6 +33,14 @@ struct Event {
     kind: String,
     #[serde(default)]
     text: String,
+}
+
+fn gateway_addr() -> std::net::SocketAddr {
+    let port = std::env::var("VOXBRIDGE_STREAMING_GATEWAY_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_GATEWAY_PORT);
+    std::net::SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 fn report_error(
@@ -104,7 +112,7 @@ pub fn spawn_streaming_worker(
             // The first frame arms the connection; subsequent frames stream
             // immediately. Connect once per enabled interval, not per turn.
             let stream = run_stream(
-                GATEWAY.parse().expect("loopback"),
+                gateway_addr(),
                 direction,
                 &config,
                 &mut chunks,
@@ -150,7 +158,7 @@ async fn run_stream(
     let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
         .await
         .context("streaming gateway connection timed out")?
-        .context("start scripts/streaming_gateway.py --allow-cloud first")?;
+        .context("start a streaming gateway on loopback (Soniox :8085 or AssemblyAI POC :8086)")?;
     stream.set_nodelay(true)?;
     let (read, mut write) = stream.into_split();
     let mut hello = serde_json::to_vec(&serde_json::json!({"source":source, "target":target}))?;
@@ -201,7 +209,7 @@ async fn run_stream(
                     let _ = events.send(PipelineEvent::Stage {
                         direction,
                         stage: "STREAM READY".into(),
-                        detail: "Soniox".into(),
+                        detail: "streaming gateway".into(),
                         elapsed_ms: began.elapsed().as_millis(),
                     });
                 }
