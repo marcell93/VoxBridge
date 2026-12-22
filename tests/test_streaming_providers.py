@@ -47,3 +47,19 @@ class ProviderSelectionTests(unittest.TestCase):
             (folder / "manifest.json").write_text(json.dumps(corpus()))
             with self.assertRaises(ValueError):
                 aggregate(folder, folder)
+
+
+class AssemblyDiagnosticTests(unittest.TestCase):
+    def test_diagnostic_selection(self):
+        from ci_assembly_retest import choose
+        rows = choose(corpus())
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["id"] in {s["id"] for s in select(corpus())} for r in rows))
+
+    def test_rate_limit_diagnostic_is_sanitized(self):
+        from assemblyai_streaming_gateway import AssemblyProviderError
+        from ci_assembly_retest import reason
+        error = AssemblyProviderError({"error": "Unauthorized Connection: Too many concurrent sessions, secret"})
+        self.assertEqual(reason(error), "session-rate-limit")
+        self.assertNotIn("secret", str(error))
+        self.assertEqual(reason(AssemblyProviderError({"error": "arbitrary credential"})), "unknown")
