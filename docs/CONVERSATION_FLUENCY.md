@@ -233,3 +233,83 @@ The targeted MT prompt follow-up passed GitHub Actions
 unmeasured because both paid experiments ran against the earlier MT prompt.
 No profile/default changed, no API key was retrieved, and both paid labels
 were removed.
+
+## Fluid-turn experiment (follow-up after provider comparison)
+
+The existing stable profile remains unchanged. The guarded Soniox gateway now
+has a separate `--fluid-turns` / `VOXBRIDGE_SONIOX_FLUID=1` experiment:
+
+- With quiet-input enabled, normal speech closes locally after the configured
+  600 ms of silence instead of the unconditional 1,400 ms. Turns that remain
+  genuinely quiet retain the 1,400 ms hangover. A two-second idle period allows
+  quiet-speech calibration again after louder speech. This is an energy
+  heuristic, not a neural VAD; it may split a speaker's mid-sentence pause.
+- A new turn can upload while the preceding turn is recovering. Events remain
+  ordered by turn ID and no whole-turn fallback replays committed speech.
+  At most two turns per direction are in flight; excess backlog stops visibly
+  rather than accumulating delayed speech. Ordered publication can still wait
+  for a slow earlier turn; this is not parallel playback.
+- A rejected translation with complete final source endpoints, each at least
+  0.85 confidence (or higher configured threshold), first uses MT-only
+  recovery, avoiding a second paid transcription. Otherwise it retranscribes
+  audio and never treats an uncertain rejected transcript as a fallback hint.
+  Confidence is not correctness; real recordings must verify this decision.
+  Recovery type is exposed in gateway events and benchmark results. Fluid
+  turns cannot be combined with speculative recovery.
+- AssemblyAI's explicit Groq mode queues up to four waiting translations in
+  FIFO order while continuing to receive transcripts. Duplicate finals do not
+  speak twice; overload or failed translation warns rather than hiding lost
+  speech. A 429 opens a shared 30–300-second cooldown (numeric Retry-After,
+  bounded), without three serial retry attempts. Already-in-flight requests
+  cannot be recalled; the native LLM Gateway/auto path is not redesigned.
+- Rust uploads the activation frame instead of discarding it. Separate
+  loopback ports can be selected per speaking direction, allowing a future
+  asymmetric provider experiment without changing the common default port.
+  The echo gate uses monotonic time and cannot shorten an existing hold.
+- Optional `pipeline.streaming_max_playout_ms` (0 = disabled; 800–10000 ms
+  otherwise) warns and skips unstarted speech items that cannot begin
+  playback before the age budget, or when the speech queue is full. Captions
+  remain available if enabled. It predicts playout from synthesized PCM,
+  not device feedback; it does **not** cancel PCM already buffered at the
+  audio device or implement acoustic echo cancellation. Leave half-duplex
+  echo protection enabled unless the audio routes are independently isolated.
+
+### Local launch
+
+With the existing cloud opt-in, Groq key, Piper service and loopback cloud
+gateway running, start Soniox with:
+
+```sh
+python scripts/streaming_gateway.py --allow-cloud --context software --fallback-groq --quiet-input --fluid-turns
+```
+
+Use the existing `configs/streaming-cpu.toml`. To opt into stale-speech
+protection, add `streaming_max_playout_ms = 2000` in its existing
+`[pipeline]` table. Direction-specific ports are
+`VOXBRIDGE_STREAMING_GATEWAY_PORT_OUTBOUND` and
+`VOXBRIDGE_STREAMING_GATEWAY_PORT_INBOUND`; unset values use the shared
+`VOXBRIDGE_STREAMING_GATEWAY_PORT` (8085 by default). The provider/key region
+is still explicit, not auto-routed between regions.
+
+### Validation and next paid measurement
+
+Offline tests: 95 Python and 67 Rust tests passed, including normal turn
+closure at 600 ms, quiet closure at 1,400 ms, next-turn capture during a
+blocked recovery, ordered output, translation-only recovery and its failure
+path, no retry storm after a mocked 429, and the activation PCM frame.
+These are simulated transport/logic tests, **not** live provider latency
+or WER results. The 800 ms difference is the local silence window only.
+
+The existing owner-triggered provider workflow additionally accepts the
+`run-fluid-comparison` label. This selects 200 distinct checksum-verified
+recordings from the fixed 1,000-clip corpus, 100 per direction (50 human and
+50 synthetic per direction), and measures both the old guarded and new fluid
+routes on every clip: 400 attempted clip/profile pairs, four sequential
+shards with 50 clips each; each failed pair is retained. Shards run serially
+to reduce quota collisions. It reports WER, missing/failed audio, first WAV
+relative to clip end, p50/p95, 700 ms coverage, and MT-only recoveries.
+No paid run is automatically initiated by a code push. Given the previous
+quota errors, the new paid experiment has not been run. It should precede
+promotion to the default. The 200-clip A/B tests isolated recordings, not
+full-duplex human conversations: a real two-person headset call, interruption
+handling, device latency and long-duration testing remain essential.

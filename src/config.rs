@@ -209,6 +209,9 @@ pub struct PipelineLimits {
     /// Minimum spacing between partial STT calls (ms).
     #[serde(default = "default_partial_interval_ms")]
     pub partial_interval_ms: u32,
+    /// Maximum predicted age of unstarted streaming speech; 0 keeps all speech.
+    #[serde(default)]
+    pub streaming_max_playout_ms: u32,
 }
 
 fn default_min_utterance_ms() -> u32 {
@@ -230,6 +233,7 @@ impl Default for PipelineLimits {
             max_utterance_ms: default_max_utterance_ms(),
             partial_transcripts: true,
             partial_interval_ms: default_partial_interval_ms(),
+            streaming_max_playout_ms: 0,
         }
     }
 }
@@ -391,6 +395,11 @@ impl Config {
         if self.pipeline.max_utterance_ms < self.pipeline.min_utterance_ms {
             bail!("pipeline.max_utterance_ms must be >= min_utterance_ms");
         }
+        if self.pipeline.streaming_max_playout_ms != 0
+            && !(800..=10_000).contains(&self.pipeline.streaming_max_playout_ms)
+        {
+            bail!("pipeline.streaming_max_playout_ms must be zero or 800..=10000");
+        }
         if self.pipeline.partial_interval_ms == 0 {
             bail!("pipeline.partial_interval_ms must be > 0");
         }
@@ -499,6 +508,18 @@ mod tests {
         let mut invalid = config;
         invalid.languages.target = "fr".into();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn streaming_playout_budget_is_opt_in_and_validated() {
+        let mut config = Config::default();
+        assert_eq!(config.pipeline.streaming_max_playout_ms, 0);
+        config.pipeline.streaming_max_playout_ms = 2000;
+        assert!(config.validate().is_ok());
+        config.pipeline.streaming_max_playout_ms = 1;
+        assert!(config.validate().is_err());
+        config.pipeline.streaming_max_playout_ms = 10_001;
+        assert!(config.validate().is_err());
     }
 
     #[test]

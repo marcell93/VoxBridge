@@ -153,6 +153,10 @@ async def pooled_groq_fallback(client, pcm, source, target, hint=""):
         text = (hint or "").strip()
     if not text:
         raise RuntimeError("Groq returned empty transcript")
+    return text, await pooled_groq_translate(client, text, source, target)
+
+
+async def pooled_groq_translate(client, text, source, target):
     resp = await client.post(GROQ + "/v1/chat/completions", json={"messages": [
         {"role": "system", "content": (
             f"Translate from {source} into {target}. "
@@ -162,7 +166,7 @@ async def pooled_groq_fallback(client, pcm, source, target, hint=""):
     translated = resp.raise_for_status().json()["choices"][0]["message"]["content"].strip()
     if not translated:
         raise RuntimeError("Groq returned empty translation")
-    return text, translated
+    return translated
 
 
 async def groq_fallback(pcm, source, target, hint=""):
@@ -176,7 +180,7 @@ class QualityGate:
     Confidence is an estimate, not semantic verification.
     """
 
-    def __init__(self, emit, threshold):
+    def __init__(self, emit, threshold, translate_only=None, *, fluid=False):
         self.emit = emit
         self.threshold = threshold
         self.committed = False
@@ -186,6 +190,10 @@ class QualityGate:
         self.speculated = False
         self.candidate = None
         self.rejected_source = ""
+        self.translate_only = translate_only
+        self.fluid = fluid
+        self.source_parts = []
+        self.source_reliable = True
 
     async def speculate(self, pcm, source, target, fallback):
         if self.speculated or self.committed or (self.seen_partial and not self.rejected):
@@ -193,8 +201,10 @@ class QualityGate:
         self.speculated = True
         await self.emit({"kind": "speculation", "text": "Early Groq recovery started"})
         if not self.committed:
-            self.candidate = asyncio.create_task(
-                asyncio.wait_for(fallback(pcm, source, target, self.rejected_source), FALLBACK_TIMEOUT_S))
+            async def recover():
+                return await asyncio.wait_for(
+                    fallback(pcm, source, target, self.rejected_source), FALLBACK_TIMEOUT_S)
+            self.candidate = asyncio.create_task(recover())
 
     async def discard_candidate(self):
         if self.candidate is not None:
@@ -212,6 +222,10 @@ class QualityGate:
         source = event["source_text"]
         target = event["target_text"]
         confidence = event["confidence"]
+        if source:
+            self.source_parts.append(source)
+        if not source or confidence is None or confidence < max(.85, self.threshold):
+            self.source_reliable = False
         await self.emit({"kind": "quality", "confidence": confidence})
         reason = None
         if not source or not target:
@@ -243,14 +257,21 @@ class QualityGate:
             return
         if not self.reasons:
             self.reasons.append("no final translation")
-        await self.emit({"kind": "fallback", "text": self.reasons[0]})
+        mt_only = (self.translate_only is not None and self.source_reliable
+                   and self.source_parts and self.candidate is None)
+        await self.emit({"kind": "fallback", "text": self.reasons[0],
+                         **({"recovery": "translation" if mt_only else "audio"} if self.fluid else {})})
         try:
-            if self.candidate is not None:
+            if mt_only:
+                text = " ".join(self.source_parts)
+                translation = await asyncio.wait_for(
+                    self.translate_only(text, source, target), FALLBACK_TIMEOUT_S)
+            elif self.candidate is not None:
                 candidate, self.candidate = self.candidate, None
                 text, translation = await candidate
             else:
                 text, translation = await asyncio.wait_for(
-                    fallback(pcm, source, target, self.rejected_source), FALLBACK_TIMEOUT_S)
+                    fallback(pcm, source, target, "" if self.fluid else self.rejected_source), FALLBACK_TIMEOUT_S)
             if not text.strip() or not translation.strip():
                 raise RuntimeError("empty fallback")
         except Exception:
@@ -262,7 +283,7 @@ class QualityGate:
         await self.emit({"kind": "speech", "text": translation})
 
 
-async def run_turn(key, source, target, factory, fallback, frames, audio, gate):
+async def run_turn(key, source, target, factory, fallback, frames, audio, gate, previous=None):
 
     async def upload(socket):
         while True:
@@ -281,6 +302,8 @@ async def run_turn(key, source, target, factory, fallback, frames, audio, gate):
                 task.result()
             if receive in done and send not in done:
                 raise RuntimeError("Soniox finished before local turn ended")
+            if previous is not None:
+                await asyncio.shield(previous)
             await asyncio.wait_for(receive, 5)
         finally:
             for task in (send, receive):
@@ -291,10 +314,12 @@ async def run_turn(key, source, target, factory, fallback, frames, audio, gate):
 
 
 async def handle_guarded_client(reader, writer, key, factory, fallback,
-                                *, min_confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, quiet_input=False):
+                                *, min_confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, quiet_input=False, fluid_turns=False, translate_only=None):
+    if fluid_turns and speculate_ms:
+        raise ValueError("Fluid turns and speculative recovery are separate experiments")
     if not 300 <= hangover_ms <= 1200 or (speculate_ms and not 200 <= speculate_ms < hangover_ms):
         raise ValueError("Invalid local turn timing")
-    if quiet_input:
+    if quiet_input and not fluid_turns:
         hangover_ms = max(hangover_ms, QUIET_HANGOVER_MS)
         if speculate_ms and speculate_ms >= hangover_ms:
             raise ValueError("Invalid local turn timing")
@@ -323,6 +348,9 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
         task = turn_frames = audio = gate = None
         silence = voice = 0
         last_loud = turn_peak = 0.0
+        idle_bytes = 0
+        retired = deque()
+        turn_id = 0
 
         async def push(frame, *, amplify=True):
             if task.done():
@@ -338,16 +366,35 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
         async def finish():
             if task is not None:
                 await asyncio.wait_for(turn_frames.put(None), 2)
-                await task
+                if fluid_turns:
+                    retired.append(task)
+                else:
+                    await task
+
+        async def reap():
+            while retired and retired[0].done():
+                await retired.popleft()
+
+        async def managed_turn(frames, captured, quality_gate, previous):
+            try:
+                await run_turn(key, source, target, factory, fallback, frames, captured, quality_gate, previous)
+            finally:
+                await quality_gate.discard_candidate()
 
         try:
             while True:
                 frame = await incoming.get()
                 if frame is None:
                     await finish()
+                    if retired:
+                        await asyncio.gather(*retired)
                     await emit({"kind": "finished"})
                     return
                 if task is None:
+                    await reap()
+                    idle_bytes += len(frame)
+                    if fluid_turns and idle_bytes >= 32000 * 2:
+                        last_loud = 0.0
                     preroll.append(frame)
                     level.calibrate(preroll)
                     # Count speech across the preceding 200 ms, not only a
@@ -359,14 +406,26 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     # otherwise start a second quiet-adapted turn.
                     if last_loud >= .01 and max(rms(f) for f in preroll) < last_loud * .1:
                         continue
+                    if fluid_turns and len(retired) >= 2:
+                        await emit({"kind": "warning", "text": "Two turns still recovering; stream stopped to avoid stale audio"})
+                        raise RuntimeError("turn backlog exceeded")
                     level.activate(preroll)
+                    idle_bytes = 0
                     turn_peak = 0.0
                     turn_frames = asyncio.Queue(maxsize=MAX_BACKLOG_FRAMES)
                     audio = bytearray()
                     silence = 0
-                    gate = QualityGate(emit, min_confidence)
-                    task = asyncio.create_task(run_turn(key, source, target, factory,
-                                                        fallback, turn_frames, audio, gate))
+                    turn_id += 1
+                    previous = retired[-1] if retired else None
+
+                    async def ordered_emit(event, previous=previous, turn_id=turn_id):
+                        if previous is not None:
+                            await asyncio.shield(previous)
+                        await emit({**event, "turn_id": turn_id})
+
+                    gate = QualityGate(ordered_emit if fluid_turns else emit, min_confidence,
+                                       translate_only if fluid_turns else None, fluid=fluid_turns)
+                    task = asyncio.create_task(managed_turn(turn_frames, audio, gate, previous))
                     for first in preroll:
                         turn_peak = max(turn_peak, rms(first))
                         await push(first)
@@ -382,16 +441,20 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                 silence = 0 if speech else silence + len(frame)
                 if speculate_ms and silence >= speculate_ms * 32 and not gate.speculated and not gate.committed:
                     await gate.speculate(bytes(audio), source, target, fallback)
-                if silence >= hangover_ms * 32:
+                turn_hangover = (max(hangover_ms, QUIET_HANGOVER_MS)
+                                 if fluid_turns and quiet_input and turn_peak < vad_threshold
+                                 else hangover_ms)
+                if silence >= turn_hangover * 32:
                     await finish()
                     last_loud = turn_peak
                     task = turn_frames = audio = gate = None
                     level.reset()
                     voice = silence = 0
         finally:
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            unfinished = list(retired) + ([task] if task is not None else [])
+            for pending in unfinished:
+                pending.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)
             if gate is not None:
                 await gate.discard_candidate()
 

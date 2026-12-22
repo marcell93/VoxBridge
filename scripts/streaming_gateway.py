@@ -277,7 +277,7 @@ async def handle_client(reader, writer, key, session_factory=soniox_session, *, 
             pass
 
 
-async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, fallback=False, confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, region="us", quiet_input=False):
+async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, fallback=False, confidence=.70, vad_threshold=.012, speculate_ms=0, hangover_ms=600, region="us", quiet_input=False, fluid_turns=False):
     # At most two simultaneous directions; don't queue additional cloud streams.
     active = 0
 
@@ -291,12 +291,13 @@ async def serve(key, port, profile="tuned", context="general", endpoint_ms=800, 
         try:
             factory = partial(soniox_session, profile=profile, context=context, endpoint_ms=endpoint_ms, region=region)
             if fallback:
-                from streaming_guard import FALLBACK_TIMEOUT_S, handle_guarded_client, pooled_groq_fallback
+                from streaming_guard import FALLBACK_TIMEOUT_S, handle_guarded_client, pooled_groq_fallback, pooled_groq_translate
                 import httpx
                 async with httpx.AsyncClient(timeout=FALLBACK_TIMEOUT_S, trust_env=False, follow_redirects=False) as http:
                     await handle_guarded_client(reader, writer, key, factory, partial(pooled_groq_fallback, http),
                                                 min_confidence=confidence, vad_threshold=vad_threshold,
-                                                speculate_ms=speculate_ms, hangover_ms=hangover_ms, quiet_input=quiet_input)
+                                                speculate_ms=speculate_ms, hangover_ms=hangover_ms, quiet_input=quiet_input,
+                                                fluid_turns=fluid_turns, translate_only=partial(pooled_groq_translate, http))
             else:
                 await handle_client(reader, writer, key, factory, quality=True)
         finally:
@@ -325,6 +326,8 @@ def main():
                         help="Opt-in early Groq recovery after local silence (0 disables extra paid requests)")
     parser.add_argument("--quiet-input", action="store_true",
                         help="Opt-in low-volume detection and bounded per-turn microphone gain")
+    parser.add_argument("--fluid-turns", action="store_true",
+                        help="Experimental adaptive turn closing, ordered overlap and MT-only recovery")
     parser.add_argument("--hangover-ms", type=int, default=600,
                         help="Local speech-turn silence in milliseconds (300–1200)")
     load_repo_env()
@@ -344,6 +347,9 @@ def main():
     if not 300 <= args.hangover_ms <= 1200 or (args.speculate_ms and
             (not fallback or not 200 <= args.speculate_ms < args.hangover_ms)):
         parser.error("Speculation needs --fallback-groq and 200 <= speculate-ms < hangover_ms")
+    fluid_turns = args.fluid_turns or env_flag("VOXBRIDGE_SONIOX_FLUID")
+    if fluid_turns and (not fallback or args.speculate_ms):
+        parser.error("--fluid-turns requires guarded recovery and cannot be combined with speculation")
     if quiet_input and not fallback:
         parser.error("--quiet-input requires --fallback-groq or VOXBRIDGE_SONIOX_GUARD=1")
     if fallback and not os.environ.get("GROQ_API_KEY", "").strip():
@@ -351,7 +357,7 @@ def main():
     try:
         asyncio.run(serve(key, args.port, args.profile, context, args.endpoint_ms,
                           fallback, args.min_confidence, args.vad_threshold,
-                          args.speculate_ms, args.hangover_ms, args.region, quiet_input))
+                          args.speculate_ms, args.hangover_ms, args.region, quiet_input, fluid_turns))
     except KeyboardInterrupt:
         pass
 

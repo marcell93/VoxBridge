@@ -16,21 +16,22 @@ env:
   BENCH_DIR: ${{ github.workspace }}/bench-local/provider-comparison
   HF_HUB_DISABLE_TELEMETRY: "1"
   HF_HUB_DISABLE_XET: "1"
+  PAIR_FLAG: ${{ github.event.label.name == 'run-fluid-comparison' && '--fluid-pair' || '' }}
 
 jobs:
   compare:
     if: >-
-      github.event.label.name == 'run-provider-comparison' &&
+      (github.event.label.name == 'run-provider-comparison' || github.event.label.name == 'run-fluid-comparison') &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.sender.login == github.repository_owner
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: ${{ github.event.label.name == 'run-fluid-comparison' && 1 || 4 }}
       matrix:
         shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,13 +50,13 @@ jobs:
         run: |
           pip install "huggingface-hub==0.36.2" "piper-tts==1.9.2" "websockets==16.0" numpy fastapi uvicorn python-multipart httpx
           python scripts/ci_streaming_providers.py models --folder "$BENCH_DIR"
-      - name: Explicit paid comparison on 20 matched recordings
+      - name: Explicit paid comparison (20 provider or 50 fluid clips per shard)
         env:
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           ASSEMBLYAI_API_KEY: ${{ secrets.ASSEMBLYAI_API_KEY }}
           HF_HUB_OFFLINE: "1"
-        run: python scripts/ci_streaming_providers.py run --allow-cloud --folder "$BENCH_DIR" --shard "${{ matrix.shard }}"
+        run: python scripts/ci_streaming_providers.py run --allow-cloud --folder "$BENCH_DIR" --shard "${{ matrix.shard }}" $PAIR_FLAG
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -88,7 +89,7 @@ jobs:
       - name: Score all matched rows
         run: |
           pip install httpx "websockets==16.0"
-          python scripts/ci_streaming_providers.py aggregate --folder "$BENCH_DIR/results" --corpus "$BENCH_DIR/corpus"
+          python scripts/ci_streaming_providers.py aggregate --folder "$BENCH_DIR/results" --corpus "$BENCH_DIR/corpus" $PAIR_FLAG
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import struct
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import urlencode
 
@@ -28,6 +29,24 @@ PORT = 8086
 WS_BASE = "wss://streaming.assemblyai.com/v3/ws"
 MAX_TEXT = 32_768
 FINISH_WAIT_S = 12.0
+MAX_PENDING_MT = 4
+RECENT_TURNS = 64
+
+
+class RateLimitCooldown:
+    """Shared between both directions; skip new MT requests after a 429."""
+    def __init__(self):
+        self.until = 0.0
+
+    def active(self):
+        return time.monotonic() < self.until
+
+    def trip(self, retry_after=None):
+        try:
+            duration = max(30.0, min(300.0, float(retry_after)))
+        except (ValueError, TypeError):
+            duration = 30.0
+        self.until = max(self.until, time.monotonic() + duration)
 
 TARGET_NAMES = {"es": "Spanish", "en": "English"}
 
@@ -58,6 +77,8 @@ class AssemblyBridge:
         self.partial = ""
         self.turn_transcripts: dict[int, str] = {}
         self.turn_translations: dict[int, str] = {}
+        self.highest_final = -1
+        self.highest_translation = -1
 
     def ingest(self, message: dict) -> list[dict]:
         msg_type = message.get("type")
@@ -72,7 +93,12 @@ class AssemblyBridge:
                 text = transcript.strip()
                 if text:
                     order = int(message.get("turn_order", 0))
+                    if order <= self.highest_final:
+                        return []
+                    self.highest_final = order
                     self.turn_transcripts[order] = text
+                    while len(self.turn_transcripts) > RECENT_TURNS:
+                        self.turn_transcripts.pop(next(iter(self.turn_transcripts)))
                     events.append({"kind": "transcript", "text": text})
                 self.partial = ""
             elif transcript.strip() and transcript != self.partial:
@@ -87,7 +113,12 @@ class AssemblyBridge:
         return events
 
     def _translation_events(self, order: int, text: str) -> list[dict]:
+        if order in self.turn_translations or order <= self.highest_translation - RECENT_TURNS:
+            return []
+        self.highest_translation = max(self.highest_translation, order)
         self.turn_translations[order] = text
+        while len(self.turn_translations) > RECENT_TURNS:
+            self.turn_translations.pop(min(self.turn_translations))
         events: list[dict] = []
         for sentence in _speech_chunks(text):
             events.append({"kind": "speech", "text": sentence})
@@ -193,12 +224,7 @@ async def groq_translate_text(client: httpx.AsyncClient, text: str, source: str,
         "max_completion_tokens": 512,
         "stream": False,
     }
-    resp = None
-    for attempt in range(3):
-        resp = await client.post(f"{GROQ}/chat/completions", json=payload)
-        if resp.status_code != 429:
-            break
-        await asyncio.sleep(1.5 * (attempt + 1))
+    resp = await client.post(f"{GROQ}/chat/completions", json=payload)
     resp.raise_for_status()
     choice = resp.json()["choices"][0]
     translated = choice["message"]["content"]
@@ -263,10 +289,13 @@ async def receive_events(
     groq_client: httpx.AsyncClient | None = None,
     source: str = "es",
     target: str = "en",
+    cooldown: RateLimitCooldown | None = None,
 ):
     bridge = AssemblyBridge(quality=quality)
     pending = pending_turns if pending_turns is not None else set()
     warned_gateway = False
+    cooldown = cooldown if cooldown is not None else RateLimitCooldown()
+    mt_queue = asyncio.Queue(maxsize=MAX_PENDING_MT)
 
     async def translate_turn(order: int, transcript: str, *, via_groq: bool) -> None:
         nonlocal warned_gateway
@@ -281,15 +310,25 @@ async def receive_events(
                     "kind": "warning",
                     "text": "AssemblyAI LLM Gateway unavailable; using Groq for translation.",
                 })
+            if cooldown.active():
+                pending.discard(order)
+                await emit({"kind": "warning", "text": "Groq rate-limit cooldown; translation skipped."})
+                return
             try:
                 text = await groq_translate_text(groq_client, transcript.strip(), source, target)
             except httpx.HTTPStatusError as exc:
                 pending.discard(order)
                 code = exc.response.status_code if exc.response is not None else 0
+                if code == 429:
+                    cooldown.trip(exc.response.headers.get("Retry-After"))
                 await emit({
                     "kind": "warning",
                     "text": f"Groq translation failed (HTTP {code}).",
                 })
+                return
+            except (httpx.HTTPError, RuntimeError, ValueError, KeyError, IndexError, TypeError):
+                pending.discard(order)
+                await emit({"kind": "warning", "text": "Groq translation unavailable; turn not spoken."})
                 return
         elif not via_groq:
             return
@@ -299,6 +338,23 @@ async def receive_events(
         for event in bridge._translation_events(order, text):
             await emit(event)
         pending.discard(order)
+
+    async def translation_worker():
+        while True:
+            order, transcript = await mt_queue.get()
+            try:
+                await translate_turn(order, transcript, via_groq=True)
+            finally:
+                mt_queue.task_done()
+
+    async def enqueue(order, transcript):
+        if not transcript:
+            return
+        if mt_queue.full():
+            pending.discard(order)
+            await emit({"kind": "warning", "text": "Translation backlog full; transcript retained, speech skipped."})
+        else:
+            mt_queue.put_nowait((order, transcript))
 
     async def wait_translations():
         if not stop_after_audio:
@@ -313,9 +369,15 @@ async def receive_events(
         deadline = loop.time() + FINISH_WAIT_S
         while pending and loop.time() < deadline:
             await asyncio.sleep(0.05)
+        if pending:
+            if worker:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            await emit({"kind": "warning", "text": "Translation drain deadline reached."})
         await socket.send(json.dumps({"type": "Terminate"}))
 
     waiter = asyncio.create_task(wait_translations()) if stop_after_audio else None
+    worker = asyncio.create_task(translation_worker()) if mt_mode == "groq" else None
     try:
         async for raw in socket:
             if isinstance(raw, bytes):
@@ -324,12 +386,14 @@ async def receive_events(
             if message.get("type") == "Turn" and message.get("end_of_turn"):
                 order = int(message.get("turn_order", 0))
                 text = str(message.get("transcript", "")).strip()
+                if order <= bridge.highest_final:
+                    continue
                 if text:
                     pending.add(order)
                 if mt_mode == "groq":
                     for event in bridge.ingest(message):
                         await emit(event)
-                    await translate_turn(order, text, via_groq=True)
+                    await enqueue(order, text)
                     continue
             if message.get("type") == "LLMGatewayResponse":
                 order = int(message.get("turn_order", 0))
@@ -342,13 +406,21 @@ async def receive_events(
                     await translate_turn(order, str(message.get("transcript", "")), via_groq=True)
                     continue
             for event in bridge.ingest(message):
+                if event["kind"] == "finished" and worker and not worker.done():
+                    try:
+                        await asyncio.wait_for(mt_queue.join(), FINISH_WAIT_S)
+                    except asyncio.TimeoutError:
+                        worker.cancel()
+                        await asyncio.gather(worker, return_exceptions=True)
+                        await emit({"kind": "warning", "text": "Translation drain deadline reached; pending speech skipped."})
                 await emit(event)
                 if event["kind"] == "finished":
                     return
     finally:
-        if waiter:
-            waiter.cancel()
-            await asyncio.gather(waiter, return_exceptions=True)
+        tasks = [task for task in (waiter, worker) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     raise RuntimeError("AssemblyAI closed before finishing")
 
 
@@ -363,6 +435,7 @@ async def handle_client(
     quality: bool = True,
     mt_mode: str = "auto",
     groq_client: httpx.AsyncClient | None = None,
+    cooldown: RateLimitCooldown | None = None,
 ):
     async def emit(event):
         writer.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
@@ -409,6 +482,7 @@ async def handle_client(
                     groq_client=groq_client,
                     source=source,
                     target=target,
+                    cooldown=cooldown,
                 )
             )
             tasks = [sending, receiving]
@@ -444,6 +518,7 @@ async def handle_client(
 
 async def serve(key: str, port: int, speech_model: str, llm_model: str, context: str, mt_mode: str):
     active = 0
+    cooldown = RateLimitCooldown()
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
     if mt_mode in ("auto", "groq") and not groq_key:
         raise ValueError("GROQ_API_KEY is required for --mt auto or --mt groq")
@@ -464,6 +539,7 @@ async def serve(key: str, port: int, speech_model: str, llm_model: str, context:
                     reader, writer, key,
                     speech_model=speech_model, llm_model=llm_model, context=context,
                     mt_mode=mt_mode, groq_client=http if mt_mode in ("auto", "groq") else None,
+                    cooldown=cooldown,
                 )
         finally:
             active -= 1

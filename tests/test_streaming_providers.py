@@ -36,6 +36,16 @@ class ProviderSelectionTests(unittest.TestCase):
                                          for r in rows), 5)
         self.assertEqual(len(MODES), 3)
 
+    def test_fluid_pair_uses_200_distinct_matched_clips(self):
+        selected = select(corpus(), fluid_pair=True)
+        self.assertEqual(selected, select(list(reversed(corpus())), fluid_pair=True))
+        self.assertEqual(len(selected), 200)
+        self.assertEqual(len({r["sha256"] for r in selected}), 200)
+        for shard in range(4):
+            self.assertEqual(sum(r["provider_shard"] == shard for r in selected), 50)
+        for language in ("es", "en"):
+            self.assertEqual(sum(r["source"] == language for r in selected), 100)
+
     def test_reject_missing_corpus(self):
         with self.assertRaises(ValueError):
             select(corpus()[:-1])

@@ -77,6 +77,7 @@ async def stream_clip(port, clip, client, *, source="es", target="en", frame_byt
         transcript, translation, spoken = [], [], []
         last_partial = ""
         fallback_requests, warnings, confidences, speculations = [], [], [], []
+        recovery_modes = []
         playout_end = 0.0
         first_text = first_audio = None
         forced_finish_ms = None
@@ -109,6 +110,7 @@ async def stream_clip(port, clip, client, *, source="es", target="en", frame_byt
                     return
                 if kind == "fallback":
                     fallback_requests.append(event.get("text", "fallback"))
+                    recovery_modes.append(event.get("recovery", "audio"))
                 elif kind == "speculation":
                     speculations.append(event.get("text", "speculation"))
                 elif kind == "warning":
@@ -155,7 +157,7 @@ async def stream_clip(port, clip, client, *, source="es", target="en", frame_byt
         return {
             "missing": missing, "last_partial": last_partial,
             "fallback_requests": fallback_requests, "warnings": warnings, "confidences": confidences,
-            "speculations": speculations,
+            "speculations": speculations, "recovery_modes": recovery_modes,
             "ideal_playout_end_after_clip_ms": None if first_audio is None else playout_end - clip.duration_ms,
             "text": " ".join(transcript), "translation": " ".join(translation),
             "spoken": " ".join(spoken), "connection_ms": connection_ms,

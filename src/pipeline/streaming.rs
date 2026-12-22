@@ -35,12 +35,27 @@ struct Event {
     text: String,
 }
 
-fn gateway_addr() -> std::net::SocketAddr {
-    let port = std::env::var("VOXBRIDGE_STREAMING_GATEWAY_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_GATEWAY_PORT);
+fn gateway_port(specific: Option<&str>, shared: Option<&str>) -> u16 {
+    [specific, shared]
+        .into_iter()
+        .flatten()
+        .find_map(|value| value.parse::<u16>().ok().filter(|port| *port != 0))
+        .unwrap_or(DEFAULT_GATEWAY_PORT)
+}
+
+fn gateway_addr(direction: PipelineDirection) -> std::net::SocketAddr {
+    let specific = std::env::var(match direction {
+        PipelineDirection::Outbound => "VOXBRIDGE_STREAMING_GATEWAY_PORT_OUTBOUND",
+        PipelineDirection::Inbound => "VOXBRIDGE_STREAMING_GATEWAY_PORT_INBOUND",
+    })
+    .ok();
+    let shared = std::env::var("VOXBRIDGE_STREAMING_GATEWAY_PORT").ok();
+    let port = gateway_port(specific.as_deref(), shared.as_deref());
     std::net::SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+fn expired_speech(limit_ms: u32, predicted_ms: u128) -> bool {
+    limit_ms != 0 && predicted_ms > u128::from(limit_ms)
 }
 
 fn report_error(
@@ -109,13 +124,14 @@ pub fn spawn_streaming_worker(
                 continue;
             }
             forward_original(original.as_ref(), &chunk);
-            // The first frame arms the connection; subsequent frames stream
-            // immediately. Connect once per enabled interval, not per turn.
+            // The first frame arms the connection and is uploaded too.
+            // Original audio was already forwarded above. Connect once per enabled interval.
             let stream = run_stream(
-                gateway_addr(),
+                gateway_addr(direction),
                 direction,
                 &config,
                 &mut chunks,
+                Some(chunk),
                 original.as_ref(),
                 &pcm,
                 &events,
@@ -144,6 +160,7 @@ async fn run_stream(
     direction: PipelineDirection,
     config: &Config,
     chunks: &mut mpsc::Receiver<CapturedChunk>,
+    first_chunk: Option<CapturedChunk>,
     original: Option<&mpsc::Sender<Vec<f32>>>,
     pcm: &mpsc::Sender<Vec<f32>>,
     events: &broadcast::Sender<PipelineEvent>,
@@ -164,12 +181,20 @@ async fn run_stream(
     let mut hello = serde_json::to_vec(&serde_json::json!({"source":source, "target":target}))?;
     hello.push(b'\n');
     write.write_all(&hello).await?;
-    let (speech_tx, mut speech_rx) = mpsc::channel::<String>(SPEECH_QUEUE);
+    let (speech_tx, mut speech_rx) = mpsc::channel::<(String, Instant)>(SPEECH_QUEUE);
     let began = Instant::now();
 
     let upload = async {
-        while let Some(chunk) = chunks.recv().await {
-            forward_original(original, &chunk);
+        let mut first = first_chunk;
+        loop {
+            let chunk = if let Some(chunk) = first.take() {
+                chunk
+            } else if let Some(chunk) = chunks.recv().await {
+                forward_original(original, &chunk);
+                chunk
+            } else {
+                break;
+            };
             if !controls.processing_enabled() {
                 return Ok(());
             }
@@ -226,9 +251,20 @@ async fn run_stream(
                     let _ = events.send(PipelineEvent::Translation { direction, text });
                 }
                 "speech" if controls.audio_translation() => {
-                    speech_tx
-                        .try_send(text)
-                        .context("TTS fell behind the live stream")?;
+                    if let Err(error) = speech_tx.try_send((text, Instant::now())) {
+                        if config.pipeline.streaming_max_playout_ms != 0
+                            && matches!(error, mpsc::error::TrySendError::Full(_))
+                        {
+                            let _ = events.send(PipelineEvent::Stage {
+                                direction,
+                                stage: "STREAM WARNING".into(),
+                                detail: "Speech queue full; skipped unstarted audio".into(),
+                                elapsed_ms: began.elapsed().as_millis(),
+                            });
+                        } else {
+                            bail!("TTS fell behind the live stream");
+                        }
+                    }
                 }
                 "fallback" | "warning" | "speculation" => {
                     let _ = events.send(PipelineEvent::Stage {
@@ -256,11 +292,30 @@ async fn run_stream(
         // queued chunks. Otherwise a later short chunk can shorten echo hold
         // while earlier audio is still playing.
         let mut playout_end = Instant::now();
-        while let Some(text) = speech_rx.recv().await {
+        while let Some((text, received_at)) = speech_rx.recv().await {
             if !controls.processing_enabled() || !controls.audio_translation() {
                 continue;
             }
             let start = Instant::now();
+            let queue_ms = playout_end
+                .max(start)
+                .saturating_duration_since(received_at)
+                .as_millis();
+            if expired_speech(config.pipeline.streaming_max_playout_ms, queue_ms) {
+                let _ = events.send(PipelineEvent::Stage {
+                    direction,
+                    stage: "STREAM WARNING".into(),
+                    detail: "Skipped stale unstarted audio; captions retained when enabled".into(),
+                    elapsed_ms: queue_ms,
+                });
+                continue;
+            }
+            let _ = events.send(PipelineEvent::Stage {
+                direction,
+                stage: "STREAM TTS QUEUE".into(),
+                detail: "Predicted delay from speech event to playout".into(),
+                elapsed_ms: queue_ms,
+            });
             let mut first = true;
             tts.synthesize_chunks(&text, target, &mut |mut audio| {
                 if !controls.processing_enabled() || !controls.audio_translation() {
@@ -325,6 +380,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn per_direction_ports_fall_back_and_stale_audio_is_opt_in() {
+        assert_eq!(gateway_port(Some("8086"), Some("8085")), 8086);
+        assert_eq!(gateway_port(Some("0"), Some("8087")), 8087);
+        assert_eq!(gateway_port(None, None), DEFAULT_GATEWAY_PORT);
+        assert!(!expired_speech(0, 50_000));
+        assert!(!expired_speech(1800, 1800));
+        assert!(expired_speech(1800, 1801));
+    }
+
     #[tokio::test]
     async fn audio_ready_before_capture_closes() {
         use tokio::io::AsyncReadExt;
@@ -339,6 +404,7 @@ mod tests {
             assert!(hello.contains("es"));
             let mut frame = [0u8; 644];
             read.read_exact(&mut frame).await.unwrap();
+            assert_eq!(&frame[..6], &[128, 2, 0, 0, 255, 63]);
             write
                 .write_all(b"{\"kind\":\"speech\",\"text\":\"Hello.\"}\n")
                 .await
@@ -357,6 +423,11 @@ mod tests {
             PipelineDirection::Outbound,
             &config,
             &mut rx,
+            Some(CapturedChunk {
+                samples: vec![0.5; 320],
+                sample_rate: 16000,
+                sequence: 0,
+            }),
             None,
             &pcm,
             &events,
@@ -369,7 +440,6 @@ mod tests {
                 sample_rate: 16000,
                 sequence: 1,
             };
-            tx.send(frame.clone()).await.unwrap();
             assert!(
                 !tokio::time::timeout(Duration::from_secs(2), playback.recv())
                     .await

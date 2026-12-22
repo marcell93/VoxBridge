@@ -7,13 +7,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Shared cross-pipeline gate state (lock-free atomics).
 #[derive(Debug, Clone)]
 pub struct EchoGate {
     enabled: bool,
     hold_ms: u64,
+    origin: Instant,
     outbound_tts_until_ms: Arc<AtomicU64>,
     inbound_tts_until_ms: Arc<AtomicU64>,
     outbound_speaking: Arc<AtomicBool>,
@@ -25,6 +26,7 @@ impl EchoGate {
         Self {
             enabled: false,
             hold_ms: 0,
+            origin: Instant::now(),
             outbound_tts_until_ms: Arc::new(AtomicU64::new(0)),
             inbound_tts_until_ms: Arc::new(AtomicU64::new(0)),
             outbound_speaking: Arc::new(AtomicBool::new(false)),
@@ -36,6 +38,7 @@ impl EchoGate {
         Self {
             enabled,
             hold_ms,
+            origin: Instant::now(),
             outbound_tts_until_ms: Arc::new(AtomicU64::new(0)),
             inbound_tts_until_ms: Arc::new(AtomicU64::new(0)),
             outbound_speaking: Arc::new(AtomicBool::new(false)),
@@ -52,8 +55,10 @@ impl EchoGate {
         if !self.enabled {
             return;
         }
-        let until = now_ms().saturating_add(self.hold_ms + millis(tts_duration));
-        self.outbound_tts_until_ms.store(until, Ordering::Relaxed);
+        let until = millis(self.origin.elapsed())
+            .saturating_add(self.hold_ms.saturating_add(millis(tts_duration)));
+        self.outbound_tts_until_ms
+            .fetch_max(until, Ordering::Relaxed);
     }
 
     /// Mark that inbound TTS started; blocks outbound capture for hold + duration.
@@ -61,8 +66,10 @@ impl EchoGate {
         if !self.enabled {
             return;
         }
-        let until = now_ms().saturating_add(self.hold_ms + millis(tts_duration));
-        self.inbound_tts_until_ms.store(until, Ordering::Relaxed);
+        let until = millis(self.origin.elapsed())
+            .saturating_add(self.hold_ms.saturating_add(millis(tts_duration)));
+        self.inbound_tts_until_ms
+            .fetch_max(until, Ordering::Relaxed);
     }
 
     pub fn set_outbound_speaking(&self, speaking: bool) {
@@ -78,7 +85,7 @@ impl EchoGate {
         if !self.enabled {
             return false;
         }
-        now_ms() < self.outbound_tts_until_ms.load(Ordering::Relaxed)
+        millis(self.origin.elapsed()) < self.outbound_tts_until_ms.load(Ordering::Relaxed)
     }
 
     /// True when outbound capture should ignore speech (inbound TTS / hold active).
@@ -86,15 +93,8 @@ impl EchoGate {
         if !self.enabled {
             return false;
         }
-        now_ms() < self.inbound_tts_until_ms.load(Ordering::Relaxed)
+        millis(self.origin.elapsed()) < self.inbound_tts_until_ms.load(Ordering::Relaxed)
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn millis(d: Duration) -> u64 {
@@ -140,6 +140,16 @@ mod tests {
         g.notify_outbound_tts(Duration::from_millis(100));
         assert!(g.block_inbound_capture());
         assert!(!g.block_outbound_capture());
+    }
+
+    #[test]
+    fn shorter_notification_never_shortens_existing_hold() {
+        let g = EchoGate::new(true, 0);
+        g.notify_inbound_tts(Duration::from_secs(5));
+        let until = g.inbound_tts_until_ms.load(Ordering::Relaxed);
+        g.clone().notify_inbound_tts(Duration::from_millis(1));
+        assert_eq!(g.inbound_tts_until_ms.load(Ordering::Relaxed), until);
+        assert!(g.block_outbound_capture());
     }
 
     #[test]

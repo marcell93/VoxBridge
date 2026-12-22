@@ -371,3 +371,179 @@ class QuietInputTests(unittest.TestCase):
         level.calibrate([bytes(640)] * 5 + [loud] * 5)
         self.assertEqual(level.threshold, .012)
         self.assertFalse(voiced(struct.pack("<h", 40) * 320, level.threshold))
+
+
+class FluidRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_high_confidence_retranslates_all_endpoints_without_audio(self):
+        events, calls = [], []
+
+        async def emit(event):
+            events.append(event)
+
+        async def mt(*args):
+            calls.append(args)
+            return "Share the screen. Thanks."
+
+        async def stt(*args):
+            self.fail("Reliable source must not be transcribed a second time")
+
+        gate = QualityGate(emit, .7, mt, fluid=True)
+        await gate.event(quality("Compartí la pantalla.", "I shared the screen.", .96))
+        await gate.event(quality("Gracias.", "Thanks.", .91))
+        await gate.finish(b"audio", "es", "en", stt)
+        self.assertEqual(calls, [("Compartí la pantalla. Gracias.", "es", "en")])
+        self.assertEqual([e["text"] for e in events if e["kind"] == "speech"],
+                         ["Share the screen. Thanks."])
+        self.assertEqual(next(e["recovery"] for e in events if e["kind"] == "fallback"), "translation")
+
+    async def test_uncertain_source_never_reused_as_hint(self):
+        for confidence in (None, .55, .8):
+            calls = []
+
+            async def emit(_):
+                pass
+
+            async def mt(*_):
+                self.fail("Uncertain STT cannot be used for translation-only recovery")
+
+            async def stt(*args):
+                calls.append(args)
+                return "Texto corregido", "Corrected text"
+
+            gate = QualityGate(emit, .7, mt, fluid=True)
+            await gate.event(quality("Compartí.", "I shared.", confidence))
+            await gate.finish(b"audio", "es", "en", stt)
+            self.assertEqual(calls, [(b"audio", "es", "en", "")])
+
+    async def test_mt_failure_is_observable_and_not_retried(self):
+        events, attempts = [], []
+
+        async def emit(event):
+            events.append(event)
+
+        async def fail(*args):
+            attempts.append(args)
+            raise RuntimeError("private")
+
+        gate = QualityGate(emit, .7, fail, fluid=True)
+        await gate.event(quality("Compartí.", "", .99))
+        await gate.finish(b"audio", "es", "en", fail)
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(any(e["kind"] == "warning" for e in events))
+        self.assertFalse(any(e["kind"] == "speech" for e in events))
+
+
+class FluidTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_adaptive_closing_and_ordered_overlap(self):
+        sockets, calls = [], []
+        started, release, second_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class Socket(EmptySocket):
+            async def send(self, frame):
+                await super().send(frame)
+                if frame == "" and self is sockets[-1] and len(sockets) == 2:
+                    second_closed.set()
+
+        @asynccontextmanager
+        async def factory(*_):
+            socket = Socket()
+            sockets.append(socket)
+            yield socket
+
+        async def fallback(*_):
+            calls.append(len(calls) + 1)
+            order = calls[-1]
+            if order == 1:
+                started.set()
+                await release.wait()
+            return f"Frase {order}", f"Turn {order}"
+
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback,
+                                        quiet_input=True, fluid_turns=True)
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            try:
+                writer.write(b'{"source":"es","target":"en"}\n')
+                await writer.drain()
+                self.assertEqual(json.loads(await reader.readline())["kind"], "ready")
+                tone = struct.pack("<h", 3000) * 320
+                frames = [tone] * 10 + [bytes(640)] * 30
+                packet = b"".join(struct.pack("<I", len(f)) + f for f in frames)
+                writer.write(packet)
+                await writer.drain()
+                await asyncio.wait_for(started.wait(), 2)
+                # At exactly 600 ms of normal silence the first recovery has
+                # started, but must not block a second finalized audio turn.
+                writer.write(packet)
+                await writer.drain()
+                await asyncio.wait_for(second_closed.wait(), 2)
+                self.assertEqual(calls, [1])
+                release.set()
+                writer.write(struct.pack("<I", 0))
+                await writer.drain()
+                speech = []
+                while True:
+                    event = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                    if event["kind"] == "speech":
+                        speech.append((event["turn_id"], event["text"]))
+                    if event["kind"] == "finished":
+                        break
+                self.assertEqual(speech, [(1, "Turn 1"), (2, "Turn 2")])
+                self.assertEqual(len(sockets), 2)
+            finally:
+                release.set()
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_quiet_turn_keeps_longer_silence(self):
+        closed = asyncio.Event()
+        packets = []
+
+        class Socket(EmptySocket):
+            async def send(self, frame):
+                await super().send(frame)
+                packets.append(frame)
+                if frame == "":
+                    closed.set()
+
+        @asynccontextmanager
+        async def factory(*_):
+            yield Socket()
+
+        async def fallback(*_):
+            return "Hola", "Hello"
+
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback,
+                                        quiet_input=True, fluid_turns=True)
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            try:
+                writer.write(b'{"source":"es","target":"en"}\n')
+                await writer.drain()
+                await reader.readline()
+                tone = struct.pack("<h", 40) * 320
+                frames = [bytes(640)] * 10 + [tone] * 10 + [bytes(640)] * 30
+                writer.write(b"".join(struct.pack("<I", len(f)) + f for f in frames))
+                await writer.drain()
+                # Wait until the provider has received all the trailing silence.
+                async def received_silence():
+                    while len(packets) < 35:
+                        await asyncio.sleep(.001)
+                await asyncio.wait_for(received_silence(), 2)
+                self.assertFalse(closed.is_set())
+                writer.write((struct.pack("<I", 640) + bytes(640)) * 40)
+                await writer.drain()
+                await asyncio.wait_for(closed.wait(), 2)
+                writer.write(struct.pack("<I", 0))
+                await writer.drain()
+                while json.loads(await asyncio.wait_for(reader.readline(), 2))["kind"] != "finished":
+                    pass
+            finally:
+                writer.close()
+                await writer.wait_closed()
