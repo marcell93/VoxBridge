@@ -4,7 +4,7 @@
 //! blocking. The GUI (or future tray menu) flips these while the bridge runs.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Snapshot of user-facing feature switches (also used in `voxbridge.toml`).
@@ -49,6 +49,7 @@ pub struct FeatureControls {
 struct FeatureControlsInner {
     /// Master power: when false, pipelines skip speech processing.
     master: AtomicBool,
+    audio_generation: AtomicU64,
     audio_translation: AtomicBool,
     notes: AtomicBool,
     notes_translation: AtomicBool,
@@ -60,6 +61,7 @@ impl FeatureControls {
         Self {
             inner: Arc::new(FeatureControlsInner {
                 master: AtomicBool::new(false),
+                audio_generation: AtomicU64::new(0),
                 audio_translation: AtomicBool::new(defaults.audio_translation),
                 notes: AtomicBool::new(defaults.notes),
                 notes_translation: AtomicBool::new(defaults.notes_translation),
@@ -78,7 +80,10 @@ impl FeatureControls {
     }
 
     pub fn set_master(&self, on: bool) {
-        self.inner.master.store(on, Ordering::Relaxed);
+        if self.inner.master.load(Ordering::Acquire) != on {
+            self.inner.audio_generation.fetch_add(1, Ordering::AcqRel);
+            self.inner.master.store(on, Ordering::Release);
+        }
     }
 
     /// True when the engine is on and at least one consumer feature is enabled.
@@ -93,7 +98,14 @@ impl FeatureControls {
     }
 
     pub fn set_audio_translation(&self, on: bool) {
-        self.inner.audio_translation.store(on, Ordering::Relaxed);
+        if self.inner.audio_translation.load(Ordering::Acquire) != on {
+            self.inner.audio_generation.fetch_add(1, Ordering::AcqRel);
+            self.inner.audio_translation.store(on, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn audio_generation(&self) -> u64 {
+        self.inner.audio_generation.load(Ordering::Acquire)
     }
 
     // --- notes ---

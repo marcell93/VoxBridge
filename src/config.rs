@@ -212,6 +212,12 @@ pub struct PipelineLimits {
     /// Maximum predicted age of unstarted streaming speech; 0 keeps all speech.
     #[serde(default)]
     pub streaming_max_playout_ms: u32,
+    /// Experimental separate original/translated device playback.
+    #[serde(default)]
+    pub streaming_live_playback: bool,
+    /// Experimental interrupt-on-voice with independently isolated audio routes.
+    #[serde(default)]
+    pub streaming_barge_in: bool,
 }
 
 fn default_min_utterance_ms() -> u32 {
@@ -234,6 +240,8 @@ impl Default for PipelineLimits {
             partial_transcripts: true,
             partial_interval_ms: default_partial_interval_ms(),
             streaming_max_playout_ms: 0,
+            streaming_live_playback: false,
+            streaming_barge_in: false,
         }
     }
 }
@@ -416,6 +424,12 @@ impl Config {
         if (self.providers.stt == "soniox") != (self.providers.translator == "streaming") {
             bail!("soniox STT and streaming translation must be configured together");
         }
+        if self.pipeline.streaming_live_playback && self.providers.stt != "soniox" {
+            bail!("streaming_live_playback requires the streaming provider");
+        }
+        if self.pipeline.streaming_barge_in && (!self.pipeline.streaming_live_playback || self.echo_gate.enabled) {
+            bail!("streaming_barge_in requires streaming_live_playback and echo_gate.enabled=false; use isolated audio routes");
+        }
         if self.providers.stt == "soniox" {
             let pair = (self.languages.source.as_str(), self.languages.target.as_str());
             if !matches!(pair, ("es", "en") | ("en", "es")) {
@@ -508,6 +522,19 @@ mod tests {
         let mut invalid = config;
         invalid.languages.target = "fr".into();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn interrupt_mode_requires_separate_playback_and_isolated_routes() {
+        let mut config = Config::parse_toml(include_str!("../configs/streaming-cpu.toml")).unwrap();
+        assert!(!config.pipeline.streaming_live_playback);
+        assert!(!config.pipeline.streaming_barge_in);
+        config.pipeline.streaming_barge_in = true;
+        assert!(config.validate().is_err());
+        config.pipeline.streaming_live_playback = true;
+        assert!(config.validate().is_err());
+        config.echo_gate.enabled = false;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

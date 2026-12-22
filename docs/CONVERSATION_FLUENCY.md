@@ -316,3 +316,86 @@ quota errors, the new paid experiment has not been run. It should precede
 promotion to the default. The 200-clip A/B tests isolated recordings, not
 full-duplex human conversations: a real two-person headset call, interruption
 handling, device latency and long-duration testing remain essential.
+
+## Follow-up: interruption-aware playback and long sessions
+
+The latest experimental profile separates original call audio from translated
+PCM all the way to the output callback. Previously the inbound mixer drained
+all waiting TTS ahead of the next original capture chunk, which could delay the
+original and make the buffering unsuitable for interruptions. The new path has
+independent short device-rate rings (160 ms translated, 100 ms original);
+translation resampling and original resampling run on separate feeders. It
+mixes/ducks frame-by-frame, never holds an original frame behind the speech
+queue, and drops excess original backlog rather than playing increasingly old
+call audio. The callback remains allocation-free and lock-free.
+
+- New `pipeline.streaming_live_playback` makes the separate path opt-in.
+  `pipeline.streaming_barge_in` independently enables an energy detector
+  on opposite-direction capture (120 ms sustained voice, 300 ms quiet release).
+  It requires live playback and explicitly disabled half-duplex echo protection.
+  When confirmed, it invalidates old speech jobs/PCM at every stage, cancels
+  the local synthesis future, and leaves original audio available according
+  to the ducking/pass-through settings. Audio generations also protect against
+  quick master/audio off-on toggles. The server may finish a canceled request;
+  audio already handed to the OS or remote call cannot be retracted.
+- Soniox fluid and AssemblyAI advertise turn tracking and attach a turn ID to
+  speech. Turn onset metadata is published immediately, independently of the
+  ordered speech output. Delayed results from an interrupted turn cannot be
+  rebound to a newer playback generation. Barge-in refuses an older gateway
+  not advertising this capability; AssemblyAI onset is its first nonempty
+  transcript, not a raw microphone timestamp. Both sides speaking concurrently
+  may suppress translated speech; captions remain, if enabled.
+- New `STREAM DEVICE FIRST PCM` measures from the local gateway speech event
+  to a device callback consuming the first PCM frame (latest observed value).
+  `STREAM SEAL TO DEVICE` is reported when local turn-seal metadata was known
+  before synthesis. This is **not** acoustic output or remote listener latency;
+  hardware/OS/call transport buffers and earlier capture/endpoint delays remain.
+- Fluid gateway receives and recovers the next turn without waiting for an
+  earlier recovery; a bounded event buffer releases completed results in
+  conversation order, discarding only provisional captions under pressure.
+  A transport interruption can recover the complete captured turn (maximum
+  two such recoveries per connection), unless speech was already committed.
+  Explicit provider errors/handshake rejection still stop visibly. A long
+  uninterrupted turn rolls over near 25 s, or at a short pause after 22 s,
+  rather than terminating the entire call; this can split a sentence.
+- Conservative ES/EN quality check detects mismatched **explicit standalone
+  integer digits** when both sides use the same number of such tokens; it does
+  not infer spelled-out numbers, dates, decimal units or semantic conversions.
+  Fluid recovery rechecks obvious untranslated, voseo and digit errors before
+  speaking. If the recovered translation fails, preserve the available source
+  transcript and warn, rather than speak a known suspicious translation.
+  These heuristics can still falsely reject valid translations; paid evaluation
+  is required before changing the default.
+
+### Try the new profile
+
+```powershell
+# With cloud gateway :8084 and modern bilingual Piper :8081 running:
+python scripts/streaming_gateway.py --allow-cloud --fallback-groq --context software --quiet-input --fluid-turns
+cargo run --release -- init-config --profile streaming-fluid --path voxbridge-fluid.toml
+# Edit device names, then:
+cargo run --release -- run --config voxbridge-fluid.toml
+```
+
+The new profile uses the framed Piper PCM endpoint (`http-stream`), separate
+live playback and a 2,000 ms predicted speech-event age budget. **Barge-in
+remains disabled and echo protection enabled by default.** Once a two-person
+test verifies independent physical headset and virtual routes with no acoustic
+feedback, set `streaming_barge_in = true` under `[pipeline]` and
+`enabled = false` under `[echo_gate]`. Do not do this on speakers or
+unverified routes. The energy gate is not acoustic echo cancellation and
+noise can trigger interruptions. The existing stable config is unchanged.
+
+### Validation scope
+
+The headless tests cover separate mixed samples, cancellation and generation
+invalidation, a simulated late old-turn gateway event, 200 repeated interruption
+hysteresis cases, 200 consecutive ordered mock-provider turns on one connection,
+parallel recovery, provider network failure, long-turn rollover, and numeric
+translation checking. No real audio device or human acoustic feedback test
+is available in headless CI. The previously prepared owner-triggered 200-clip
+paid A/B remains the first measurement of real Soniox quality/latency;
+it deliberately retains the same WAV TTS protocol across profiles to isolate
+STT/MT. Evaluate the separate Piper streaming benchmark and the device
+callback metrics independently. Do not interpret simulated scenarios as real
+WER or measured live conversation latency.

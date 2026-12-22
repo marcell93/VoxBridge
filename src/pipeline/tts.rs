@@ -122,6 +122,7 @@ impl TextToSpeech for PiperTts {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn piper binary `{}`", self.bin))?;
 

@@ -433,10 +433,50 @@ class FluidRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(e["kind"] == "speech" for e in events))
 
 
+    async def test_explicit_integer_mismatch_retranslates_and_checks_recovery(self):
+        events, calls = [], []
+
+        async def emit(event):
+            events.append(event)
+
+        async def mt(*args):
+            calls.append(args)
+            return "We have 50 users."
+
+        async def stt(*_):
+            self.fail("A reliable source with wrong digits should only need MT")
+
+        gate = QualityGate(emit, .7, mt, fluid=True)
+        await gate.event(quality("Tenemos 50 usuarios.", "We have 15 users.", .96))
+        await gate.finish(b"audio", "es", "en", stt)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([e["text"] for e in events if e["kind"] == "speech"], ["We have 50 users."])
+        self.assertIn("explicit numeral mismatch", [e.get("text") for e in events])
+
+        events.clear()
+        async def bad_mt(*_):
+            return "We have 15 users."
+        gate = QualityGate(emit, .7, bad_mt, fluid=True)
+        await gate.event(quality("Tenemos 50 usuarios.", "We have 15 users.", .96))
+        await gate.finish(b"audio", "es", "en", stt)
+        self.assertEqual([e["text"] for e in events if e["kind"] == "transcript"], ["Tenemos 50 usuarios."])
+        self.assertFalse(any(e["kind"] == "speech" for e in events))
+        self.assertTrue(any(e["kind"] == "warning" for e in events))
+
+    def test_numeric_heuristic_avoids_ambiguous_formats(self):
+        from streaming_guard import explicit_numeral_mismatch as mismatch
+        self.assertTrue(mismatch("50 usuarios", "15 users"))
+        self.assertFalse(mismatch("50 y 15", "15 and 50"))
+        self.assertFalse(mismatch("1,5 litros", "1.5 liters"))
+        self.assertFalse(mismatch("50 usuarios", "fifty users"))
+        self.assertFalse(mismatch("12:30", "12:35"))
+
+
 class FluidTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_adaptive_closing_and_ordered_overlap(self):
         sockets, calls = [], []
         started, release, second_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        second_recovered = asyncio.Event()
 
         class Socket(EmptySocket):
             async def send(self, frame):
@@ -456,6 +496,8 @@ class FluidTransportTests(unittest.IsolatedAsyncioTestCase):
             if order == 1:
                 started.set()
                 await release.wait()
+            else:
+                second_recovered.set()
             return f"Frase {order}", f"Turn {order}"
 
         async def handler(reader, writer):
@@ -480,7 +522,8 @@ class FluidTransportTests(unittest.IsolatedAsyncioTestCase):
                 writer.write(packet)
                 await writer.drain()
                 await asyncio.wait_for(second_closed.wait(), 2)
-                self.assertEqual(calls, [1])
+                await asyncio.wait_for(second_recovered.wait(), 2)
+                self.assertEqual(calls, [1, 2])
                 release.set()
                 writer.write(struct.pack("<I", 0))
                 await writer.drain()
@@ -497,6 +540,124 @@ class FluidTransportTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 writer.close()
                 await writer.wait_closed()
+
+    async def test_provider_disconnect_still_recovers_complete_turn(self):
+        calls = []
+
+        @asynccontextmanager
+        async def factory(*_):
+            raise OSError("private provider detail")
+            yield  # async context manager
+
+        async def fallback(pcm, source, target, hint=""):
+            calls.append((pcm, hint))
+            return "Hola.", "Hello."
+
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback,
+                                        fluid_turns=True)
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            try:
+                writer.write(b'{"source":"es","target":"en"}\n')
+                await writer.drain()
+                ready = json.loads(await reader.readline())
+                self.assertTrue(ready["turn_tracking"])
+                tone = struct.pack("<h", 3000) * 320
+                frames = [tone] * 20 + [bytes(640)] * 30
+                writer.write(b"".join(struct.pack("<I", len(f)) + f for f in frames) + struct.pack("<I", 0))
+                await writer.drain()
+                events = []
+                while True:
+                    event = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                    events.append(event)
+                    if event["kind"] == "finished":
+                        break
+                self.assertEqual(calls, [(b"".join(frames), "")])
+                self.assertEqual([e["text"] for e in events if e["kind"] == "speech"], ["Hello."])
+                self.assertTrue(any(e["kind"] == "turn_start" for e in events))
+                self.assertTrue(any(e["kind"] == "turn_sealed" for e in events))
+                self.assertNotIn("private provider detail", json.dumps(events))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_200_turns_over_one_connection_are_ordered_and_unique(self):
+        # This is a mock-provider protocol endurance test, not a WER corpus.
+        calls = []
+        @asynccontextmanager
+        async def factory(*_):
+            yield EmptySocket()
+        async def fallback(pcm, source, target, hint=""):
+            calls.append(len(pcm))
+            return f"Frase {len(calls)}", f"Turn {len(calls)}"
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback, fluid_turns=True)
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+            try:
+                writer.write(b'{"source":"es","target":"en"}\n')
+                await writer.drain()
+                await reader.readline()
+                for i in range(1, 201):
+                    tone = struct.pack("<h", 2200 + i) * 320
+                    frames = [tone] * 5 + [bytes(640)] * 30
+                    writer.write(b"".join(struct.pack("<I", len(f)) + f for f in frames))
+                    await writer.drain()
+                    while True:
+                        event = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                        if event["kind"] == "speech":
+                            self.assertEqual((event["turn_id"], event["text"]), (i, f"Turn {i}"))
+                            break
+                        self.assertNotEqual(event["kind"], "error")
+                writer.write(struct.pack("<I", 0))
+                await writer.drain()
+                self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 2))["kind"], "finished")
+                self.assertEqual(len(calls), 200)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    async def test_long_unbroken_voice_rolls_over_without_disconnect(self):
+        from unittest.mock import patch
+        calls = []
+        @asynccontextmanager
+        async def factory(*_):
+            yield EmptySocket()
+        async def fallback(pcm, *_):
+            calls.append(len(pcm))
+            return "Hola", "Hello"
+        async def handler(reader, writer):
+            await handle_guarded_client(reader, writer, "test", factory, fallback, fluid_turns=True)
+        with patch("streaming_guard.MAX_TURN_BYTES", 16 * 640):
+            server = await asyncio.start_server(handler, "127.0.0.1", 0)
+            async with server:
+                reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+                try:
+                    writer.write(b'{"source":"es","target":"en"}\n')
+                    await writer.drain()
+                    await reader.readline()
+                    tone = struct.pack("<h", 3000) * 320
+                    # Shortened sample cap for a deterministic rollover test.
+                    for expected in (1, 2):
+                        writer.write((struct.pack("<I", 640) + tone) * 15)
+                        await writer.drain()
+                        while True:
+                            event = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                            self.assertNotEqual(event["kind"], "error")
+                            if event["kind"] == "speech":
+                                self.assertEqual(event["turn_id"], expected)
+                                break
+                    writer.write(struct.pack("<I", 0))
+                    await writer.drain()
+                    self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 2))["kind"], "finished")
+                    self.assertEqual(calls, [15 * 640, 15 * 640])
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
 
     async def test_quiet_turn_keeps_longer_silence(self):
         closed = asyncio.Event()

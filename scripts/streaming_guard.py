@@ -8,7 +8,7 @@ This intentionally trades some endpoint latency for reliability. No retries.
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
 import io
 import json
 import math
@@ -17,6 +17,7 @@ import struct
 import wave
 
 import httpx
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from streaming_gateway import MAX_FRAME, ProviderError, receive_events
 
@@ -123,6 +124,29 @@ def voseo_as_past(source, target):
     if PAST_MARK.search(source):
         return False
     return bool(VOSEO_COMMAND.search(source) and EN_PAST.search(target))
+
+
+# Only compare explicit standalone integers on both sides. Formatted numbers,
+# amounts with decimal/group separators, dates, times, versions, or spelled-out
+# numbers are deliberately left to semantic evaluation (avoid false alarms).
+NUMERAL = re.compile(r"(?<!\w)\d+(?:[.,:/-]\d+)*(?!\w)")
+
+
+def explicit_numeral_mismatch(source, target):
+    src, dst = NUMERAL.findall(source), NUMERAL.findall(target)
+    if not src or len(src) != len(dst) or not all(n.isdecimal() for n in src + dst):
+        return False
+    return Counter(n.lstrip("0") or "0" for n in src) != Counter(n.lstrip("0") or "0" for n in dst)
+
+
+def translation_problem(source, target, *, fluid=False):
+    if looks_untranslated(source, target):
+        return "untranslated output"
+    if voseo_as_past(source, target):
+        return "voseo imperative translated as past"
+    if fluid and explicit_numeral_mismatch(source, target):
+        return "explicit numeral mismatch"
+    return None
 
 
 def wav_bytes(pcm):
@@ -232,10 +256,8 @@ class QualityGate:
             reason = "incomplete endpoint"
         elif confidence is None or confidence < self.threshold:
             reason = "low or missing confidence"
-        elif looks_untranslated(source, target):
-            reason = "untranslated output"
-        elif voseo_as_past(source, target):
-            reason = "voseo imperative translated as past"
+        else:
+            reason = translation_problem(source, target, fluid=self.fluid)
         if reason:
             self.rejected = True
             self.reasons.append(reason)
@@ -274,7 +296,13 @@ class QualityGate:
                     fallback(pcm, source, target, "" if self.fluid else self.rejected_source), FALLBACK_TIMEOUT_S)
             if not text.strip() or not translation.strip():
                 raise RuntimeError("empty fallback")
+            if self.fluid and translation_problem(text, translation, fluid=True):
+                await self.emit({"kind": "transcript", "text": text})
+                await self.emit({"kind": "warning", "text": "Recovered translation failed quality checks; speech omitted"})
+                return
         except Exception:
+            if mt_only:
+                await self.emit({"kind": "transcript", "text": " ".join(self.source_parts)})
             await self.emit({"kind": "warning", "text": "Groq recovery failed; check local cloud gateway"})
             return
         await self.emit({"kind": "transcript", "text": text})
@@ -283,32 +311,52 @@ class QualityGate:
         await self.emit({"kind": "speech", "text": translation})
 
 
-async def run_turn(key, source, target, factory, fallback, frames, audio, gate, previous=None):
+async def run_turn(key, source, target, factory, fallback, frames, audio, gate, disconnect_budget):
+    sealed = False
 
     async def upload(socket):
+        nonlocal sealed
         while True:
             frame = await frames.get()
             if frame is None:
+                sealed = True
                 await asyncio.wait_for(socket.send(""), 2)
                 return
             await asyncio.wait_for(socket.send(frame), 2)
 
-    async with factory(key, source, target) as socket:
-        send = asyncio.create_task(upload(socket))
-        receive = asyncio.create_task(receive_events(socket, gate.event, quality=True))
-        try:
-            done, _ = await asyncio.wait([send, receive], return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-            if receive in done and send not in done:
-                raise RuntimeError("Soniox finished before local turn ended")
-            if previous is not None:
-                await asyncio.shield(previous)
-            await asyncio.wait_for(receive, 5)
-        finally:
-            for task in (send, receive):
-                task.cancel()
-            await asyncio.gather(send, receive, return_exceptions=True)
+    try:
+        async with factory(key, source, target) as socket:
+            send = asyncio.create_task(upload(socket))
+            receive = asyncio.create_task(receive_events(socket, gate.event, quality=True))
+            try:
+                done, _ = await asyncio.wait([send, receive], return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+                if receive in done and send not in done:
+                    raise RuntimeError("Soniox finished before local turn ended")
+                await asyncio.wait_for(receive, 5)
+            finally:
+                for task in (send, receive):
+                    task.cancel()
+                await asyncio.gather(send, receive, return_exceptions=True)
+    except (ProviderError, InvalidStatus):
+        # Authentication, account quota and invalid provider configuration are
+        # not transient audio errors. Never hide them behind paid failover.
+        raise
+    except (ConnectionClosed, OSError, TimeoutError, RuntimeError):
+        if not gate.fluid:
+            raise
+        # Keep collecting the complete bounded turn after a provider disconnect.
+        # If any speech was already released, never replay it; otherwise recovery
+        # must transcribe the audio, not a possibly incomplete source transcript.
+        if disconnect_budget[0] >= 2:
+            raise RuntimeError("provider transport recovery budget exhausted") from None
+        disconnect_budget[0] += 1
+        gate.rejected = True
+        gate.source_reliable = False
+        gate.reasons.append("provider stream interrupted")
+        while not sealed:
+            sealed = await frames.get() is None
     # PCM is complete at this point. No audio is written to disk.
     await gate.finish(bytes(audio), source, target, fallback)
 
@@ -351,6 +399,7 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
         idle_bytes = 0
         retired = deque()
         turn_id = 0
+        disconnect_budget = [0]
 
         async def push(frame, *, amplify=True):
             if task.done():
@@ -365,6 +414,8 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
 
         async def finish():
             if task is not None:
+                if fluid_turns:
+                    await emit({"kind": "turn_sealed", "turn_id": turn_id})
                 await asyncio.wait_for(turn_frames.put(None), 2)
                 if fluid_turns:
                     retired.append(task)
@@ -375,10 +426,27 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
             while retired and retired[0].done():
                 await retired.popleft()
 
-        async def managed_turn(frames, captured, quality_gate, previous):
+        async def managed_turn(frames, captured, quality_gate, previous, output, current_id):
+            async def produce():
+                await run_turn(key, source, target, factory, fallback, frames, captured, quality_gate, disconnect_budget)
+                if output is not None:
+                    await output.put(None)
+
+            async def publish():
+                if previous is not None:
+                    await asyncio.shield(previous)
+                while (event := await output.get()) is not None:
+                    await emit({**event, "turn_id": current_id})
+
+            tasks = [asyncio.create_task(produce())]
+            if output is not None:
+                tasks.append(asyncio.create_task(publish()))
             try:
-                await run_turn(key, source, target, factory, fallback, frames, captured, quality_gate, previous)
+                await asyncio.gather(*tasks)
             finally:
+                for pending in tasks:
+                    pending.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await quality_gate.discard_candidate()
 
         try:
@@ -418,14 +486,25 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                     turn_id += 1
                     previous = retired[-1] if retired else None
 
-                    async def ordered_emit(event, previous=previous, turn_id=turn_id):
-                        if previous is not None:
-                            await asyncio.shield(previous)
-                        await emit({**event, "turn_id": turn_id})
+                    output = asyncio.Queue(maxsize=96) if fluid_turns else None
+                    if fluid_turns:
+                        # Control events are intentionally not ordered behind a
+                        # prior recovery: the client needs turn identity at onset.
+                        await emit({"kind": "turn_start", "turn_id": turn_id})
 
-                    gate = QualityGate(ordered_emit if fluid_turns else emit, min_confidence,
+                    async def buffer_emit(event, output=output):
+                        if output is None:
+                            await emit(event)
+                            return
+                        # Partial captions are disposable under backpressure;
+                        # reserve space for transcript, translation and speech.
+                        if event["kind"] == "partial" and output.qsize() >= 48:
+                            return
+                        await asyncio.wait_for(output.put(event), 20)
+
+                    gate = QualityGate(buffer_emit, min_confidence,
                                        translate_only if fluid_turns else None, fluid=fluid_turns)
-                    task = asyncio.create_task(managed_turn(turn_frames, audio, gate, previous))
+                    task = asyncio.create_task(managed_turn(turn_frames, audio, gate, previous, output, turn_id))
                     for first in preroll:
                         turn_peak = max(turn_peak, rms(first))
                         await push(first)
@@ -444,9 +523,14 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
                 turn_hangover = (max(hangover_ms, QUIET_HANGOVER_MS)
                                  if fluid_turns and quiet_input and turn_peak < vad_threshold
                                  else hangover_ms)
-                if silence >= turn_hangover * 32:
+                rollover = fluid_turns and (
+                    len(audio) >= MAX_TURN_BYTES - FRAME_BYTES or
+                    (len(audio) >= 22 * 32000 and silence >= 200 * 32))
+                if silence >= turn_hangover * 32 or rollover:
+                    if rollover and silence < turn_hangover * 32:
+                        await emit({"kind": "warning", "text": "Long speech turn split at the safety limit", "turn_id": turn_id})
                     await finish()
-                    last_loud = turn_peak
+                    last_loud = 0.0 if rollover else turn_peak
                     task = turn_frames = audio = gate = None
                     level.reset()
                     voice = silence = 0
@@ -464,7 +548,7 @@ async def handle_guarded_client(reader, writer, key, factory, fallback,
         source, target = hello["source"], hello["target"]
         if (source, target) not in (("es", "en"), ("en", "es")):
             raise ValueError("unsupported languages")
-        await emit({"kind": "ready"})
+        await emit({"kind": "ready", **({"turn_tracking": True} if fluid_turns else {})})
         tasks = [asyncio.create_task(read_frames()), asyncio.create_task(process(source, target))]
         await asyncio.gather(*tasks)
     except (asyncio.IncompleteReadError, ConnectionError):

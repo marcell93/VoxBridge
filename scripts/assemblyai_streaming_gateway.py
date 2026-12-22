@@ -106,7 +106,7 @@ class AssemblyBridge:
             self.turn_translations.pop(min(self.turn_translations))
         events: list[dict] = []
         for sentence in _speech_chunks(text):
-            events.append({"kind": "speech", "text": sentence})
+            events.append({"kind": "speech", "text": sentence, "turn_id": order})
         events.append({"kind": "translation", "text": text})
         if self.quality:
             events.append({
@@ -279,6 +279,7 @@ async def receive_events(
     bridge = AssemblyBridge(quality=quality)
     pending = pending_turns if pending_turns is not None else set()
     warned_gateway = False
+    highest_started = -1
     cooldown = cooldown if cooldown is not None else RateLimitCooldown()
     mt_queue = asyncio.Queue(maxsize=MAX_PENDING_MT)
 
@@ -368,6 +369,13 @@ async def receive_events(
             if isinstance(raw, bytes):
                 continue
             message = json.loads(raw)
+            if message.get("type") == "Turn" and str(message.get("transcript", "")).strip():
+                order = int(message.get("turn_order", 0))
+                if order > highest_started:
+                    highest_started = order
+                    await emit({"kind": "turn_start", "turn_id": order})
+                if message.get("end_of_turn") and order > bridge.highest_final:
+                    await emit({"kind": "turn_sealed", "turn_id": order})
             if message.get("type") == "Turn" and message.get("end_of_turn"):
                 order = int(message.get("turn_order", 0))
                 text = str(message.get("transcript", "")).strip()
@@ -454,7 +462,7 @@ async def handle_client(
             use_llm_gateway=use_llm,
         ) as socket:
             await _wait_begin(socket)
-            await emit({"kind": "ready"})
+            await emit({"kind": "ready", "turn_tracking": True})
             sending = asyncio.create_task(upload(socket))
             receiving = asyncio.create_task(
                 receive_events(
