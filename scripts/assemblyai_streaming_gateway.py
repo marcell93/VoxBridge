@@ -18,7 +18,7 @@ import httpx
 from websockets.asyncio.client import connect
 
 from load_env import cloud_opt_in, load_repo_env
-from streaming_gateway import CONTEXT_TEXT, MAX_FRAME, ProviderError, SENTENCE
+from streaming_gateway import CONTEXT_TEXT, MAX_FRAME, SENTENCE
 
 GROQ = "https://api.groq.com/openai/v1"
 MT_MODEL = "openai/gpt-oss-20b"
@@ -30,6 +30,24 @@ MAX_TEXT = 32_768
 FINISH_WAIT_S = 12.0
 
 TARGET_NAMES = {"es": "Spanish", "en": "English"}
+
+
+class AssemblyProviderError(RuntimeError):
+    """Whitelisted diagnostics; never surface a provider's raw message or key."""
+
+    def __init__(self, message: dict):
+        raw = str(message.get("error", "")).lower()
+        reasons = (
+            ("too many concurrent sessions", "session-rate-limit"),
+            ("insufficient funds", "insufficient-funds"),
+            ("invalid api key", "invalid-key"),
+            ("missing authorization", "missing-authorization"),
+            ("api key is disabled", "disabled-key"),
+            ("no metronome account", "billing-not-configured"),
+            ("audio transmission rate exceeded", "audio-rate-limit"),
+        )
+        reason = next((label for substring, label in reasons if substring in raw), "unknown")
+        super().__init__("AssemblyAI provider error: " + reason)
 
 
 class AssemblyBridge:
@@ -44,10 +62,7 @@ class AssemblyBridge:
     def ingest(self, message: dict) -> list[dict]:
         msg_type = message.get("type")
         if msg_type == "Error":
-            raise ProviderError(
-                {"error_code": 400, "error_type": "provider",
-                 "error_message": str(message.get("error", "assemblyai"))[:240]}
-            )
+            raise AssemblyProviderError(message)
         events: list[dict] = []
         if msg_type == "Turn":
             transcript = str(message.get("transcript", ""))
@@ -222,10 +237,7 @@ async def _wait_begin(socket) -> None:
         if message.get("type") == "Begin":
             return
         if message.get("type") == "Error":
-            raise ProviderError(
-                {"error_code": 400, "error_type": "provider",
-                 "error_message": str(message.get("error", "begin"))[:240]}
-            )
+            raise AssemblyProviderError(message)
 
 
 async def receive_events(
@@ -398,7 +410,7 @@ async def handle_client(
     except (asyncio.IncompleteReadError, ConnectionError):
         pass
     except Exception as exc:
-        if isinstance(exc, ProviderError):
+        if isinstance(exc, AssemblyProviderError):
             detail = str(exc)
         else:
             detail = f"Streaming connection failed ({type(exc).__name__})"
