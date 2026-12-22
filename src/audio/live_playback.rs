@@ -395,6 +395,80 @@ mod tests {
         );
     }
     #[test]
+    fn repeated_interruptions_preserve_stereo_original_and_never_replay_old_pcm() {
+        let flags = FeatureControls::from_defaults();
+        flags.set_master(true);
+        let control = PlaybackControl::new(flags);
+        let (mut ot, mut or) = HeapRb::<f32>::new(7).split();
+        let (mut st, mut sr) = HeapRb::<SpeechSample>::new(7).split();
+        for turn in 0..200 {
+            let frames = turn % 5 + 1;
+            let old = control.ticket();
+            let item = |ticket, value, first| SpeechSample {
+                value,
+                ticket,
+                event_at: Instant::now(),
+                sealed_at: Some(Instant::now()),
+                first,
+            };
+            for _ in 0..3 {
+                assert!(st.try_push(item(old, -0.9, true)).is_ok());
+            }
+            control.set_blocked(true);
+            control.set_blocked(false);
+            assert!(st.try_push(item(control.ticket(), 0.4, true)).is_ok());
+            assert_eq!(ot.push_slice(&vec![0.5; frames]), frames);
+            let mut out = vec![99.0; frames * 2 + 1];
+            render(&mut or, &mut sr, &mut out, 2, &config(), &control, 7, |s| s);
+            assert_eq!(&out[..2], &[0.5, 0.5]);
+            assert!(out[2..frames * 2].iter().all(|&sample| sample == 0.5));
+            assert_eq!(out[frames * 2], 0.0);
+            assert_eq!(control.rendered().0, (turn + 1) as u64);
+        }
+        assert_eq!(
+            control.shared.invalidated_samples.load(Ordering::Relaxed),
+            600
+        );
+    }
+
+    #[test]
+    fn discard_budget_never_starves_original_and_invalid_floats_are_silenced() {
+        let flags = FeatureControls::from_defaults();
+        flags.set_master(true);
+        let control = PlaybackControl::new(flags);
+        let (mut ot, mut or) = HeapRb::<f32>::new(8).split();
+        let (mut st, mut sr) = HeapRb::<SpeechSample>::new(8).split();
+        let old = control.ticket();
+        for _ in 0..4 {
+            assert!(st
+                .try_push(SpeechSample {
+                    value: 0.9,
+                    ticket: old,
+                    event_at: Instant::now(),
+                    sealed_at: None,
+                    first: true,
+                })
+                .is_ok());
+        }
+        control.invalidate();
+        assert_eq!(ot.push_slice(&[0.25, f32::NAN, 2.0, -2.0]), 4);
+        let mut out = [99.0; 4];
+        render(&mut or, &mut sr, &mut out, 1, &config(), &control, 2, |s| s);
+        assert_eq!(out, [0.25, 0.0, 1.0, -1.0]);
+        assert_eq!(control.rendered().0, 0);
+        assert_eq!(
+            control.shared.invalidated_samples.load(Ordering::Relaxed),
+            2
+        );
+        render(&mut or, &mut sr, &mut out, 1, &config(), &control, 2, |s| s);
+        assert_eq!(out, [0.0; 4]);
+        assert_eq!(
+            control.shared.invalidated_samples.load(Ordering::Relaxed),
+            4
+        );
+    }
+
+    #[test]
     fn fast_off_on_never_resurrects_a_speech_ticket() {
         let flags = FeatureControls::from_defaults();
         flags.set_master(true);

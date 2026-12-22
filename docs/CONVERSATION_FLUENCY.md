@@ -399,3 +399,97 @@ it deliberately retains the same WAV TTS protocol across profiles to isolate
 STT/MT. Evaluate the separate Piper streaming benchmark and the device
 callback metrics independently. Do not interpret simulated scenarios as real
 WER or measured live conversation latency.
+
+## Extended verification — 2026-12-22
+
+### Completed and reproducible
+
+| Validation | Result | Scope |
+|---|---|---|
+| [Previous CI, revision 947c648](https://github.com/marcell93/VoxBridge/actions/runs/51104070721) | Passed (101 Python + 74 Rust tests) | Headless Linux regression suite and audio performance workflow |
+| Extended local suite in this revision | 112 Python + 78 Rust tests passed (190 total) | Real loopback protocol with fake upstreams, audio render and PCM parser; no paid API requests |
+| [Piper native PCM comparison, revision 947c648](https://github.com/marcell93/VoxBridge/actions/runs/51144725656) | Passed (20 paired utterances) | Same warmed bilingual voices, CPU-only GitHub runner, no network TTS |
+
+The eleven new Python tests cover simultaneous ES→EN and EN→ES independent
+connections, explicit 401/403/429 provider rejection without paid retry,
+malformed PCM frames, bounded transport recovery and recovery circuit,
+no duplicate speech after committed-audio disconnect, cancellation of two
+pending recoveries on client disconnect, and stopping a third backlogged turn.
+The remaining four Python cases exercise the persistent replay benchmark itself:
+deterministic balanced corpus selection and checksum rejection, one handshake
+for ten complete turns, preserved partial results on failure without upstream
+error details, and correct scoring without assuming one clip equals one turn.
+
+Four new Rust tests cover 200 sequences of invalidated speech generations and
+stereo ring wrapping, bounded stale-sample discard while original audio remains
+available, nonfinite input and clipping, 200 deterministic HTTP PCM fragmentation
+patterns, bad rates, oversized frames and post-EOF data. These are deterministic
+stress cases, not 200 measured conversations.
+
+**Real Piper CPU timings (milliseconds, p50 / p95):**
+
+| Group | n | First full WAV | First complete PCM frame | Full streaming response |
+|---|---:|---:|---:|---:|
+| Short | 10 | 39 / 47 | 37 / 52 | 38 / 53 |
+| Long | 10 | 206 / 233 | 63 / 130 | 211 / 231 |
+| All | 20 | 47 / 231 | 48 / 127 | 53 / 230 |
+
+For long utterances native PCM availability improved by 143 ms (69.4%) at
+p50 and 103 ms (44.2%) at p95; short-utterance p95 actually increased by 5 ms.
+The source artifact is
+[piper-streaming-results](https://github.com/marcell93/VoxBridge/actions/runs/51144725656/artifacts/17583107355).
+This establishes a synthesis advantage for longer speech, but does not measure
+the sound at either participant's headset, nor include provider or call latency.
+
+### Real paid validation and Windows CI
+
+- [200-recording guarded vs fluid A/B](https://github.com/marcell93/VoxBridge/actions/runs/51144725680):
+  started on revision 947c648; first shard reached the paid comparison step on
+  2026-12-22, other shards were queued when this record was written. 200
+  checksum-verified recordings and 400 matched profile/recording combinations,
+  four sequential shards (50 clips each). Real-time replay with 20 ms frames,
+  identical warmed full-WAV TTS to isolate STT/MT. Uses a circuit breaker and
+  retains failures as rows. **No final metrics yet.** Read the aggregate
+  `provider-summary` artifact; compare completion, WER, critical lexical
+  mismatches, recoveries, and complete-within-700-ms counts, not only p50.
+- The extra owner-only `run-conversation-replay` label starts the
+  `conversation` job in the same paid workflow and concurrency group (no
+  cancellation of the active paid A/B). It selects 20 distinct recordings
+  (10 per direction, five public human recordings and five synthetic, including
+  quiet and noisy speech per direction) from the checksum-verified 1,000-clip
+  artifact, and replays the identical sequences through Soniox fluid and
+  AssemblyAI Agent + Groq. Four sequential gateway sessions, 40 clip-route
+  combinations, 20 ms PCM frames and 1.6 seconds between clips, no
+  per-clip reconnections at the local gateway. Soniox may still open a new
+  upstream connection per local turn; AssemblyAI maintains one upstream
+  session per direction. The new run has not been measured at documentation
+  time. Session WER is alignment over concatenated source text, not
+  an assumed mapping from provider turns to clips. The artifact also includes
+  planned/sent IDs, event counts, warnings, TTS-completion status, first
+  native PCM latency from speech event, and seal-to-PCM when associated turn
+  metadata exists. Failed sessions retain their partial results; incomplete
+  sessions fail the workflow after publishing the artifact. Latency includes
+  local TTS queue wait but not actual device rendering or remote call transport;
+  only fully validated TTS streams enter latency statistics.
+- The normal PR performance workflow now also runs a headless Rust test on
+  Windows and checks the default GUI/all targets. Its first run on this
+  revision must be inspected before treating Windows compatibility as verified.
+  CI cannot confirm the user's actual audio devices and routing.
+
+Reproduce the no-secret tests:
+
+```sh
+python -m unittest discover -s tests -v
+cargo test --locked --release --no-default-features
+cargo check --locked --all-targets  # on Windows with default GUI dependencies
+```
+
+The paid workflows require an explicit owner label; secrets are scoped to the
+provider step and not given to Piper. Do not rerun a paid comparison merely
+because its jobs are queued. This revision changes tests and documentation,
+not the stable provider defaults. A real two-person headset/virtual-device
+trial remains necessary: back-and-forth dialogue, overlap and interruption,
+mute/off-on, noisy room, real network from Uruguay, and capture-to-remote-ear
+latency. The corpus is read/synthetic speech, not spontaneous live dialogue;
+WER measures transcription rather than translation accuracy. The owner should
+choose a default only after assessing both completion and the long latency tail.

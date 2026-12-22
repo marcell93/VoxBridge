@@ -96,3 +96,43 @@ jobs:
           name: provider-summary
           path: ${{ env.BENCH_DIR }}/results/provider-summary.json
           if-no-files-found: warn
+
+  conversation:
+    if: >-
+      github.event.label.name == 'run-conversation-replay' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.sender.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: streaming-1000-corpus
+          path: ${{ env.BENCH_DIR }}
+          run-id: 50930235003
+          github-token: ${{ github.token }}
+      - name: Install and warm local models (no provider secrets)
+        run: |
+          pip install "huggingface-hub==0.36.2" "piper-tts==1.9.2" "websockets==16.0" numpy fastapi uvicorn python-multipart httpx
+          python scripts/ci_streaming_providers.py models --folder "$BENCH_DIR"
+      - name: Replay 10 turns per direction per route, with native PCM timing
+        env:
+          SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ASSEMBLYAI_API_KEY: ${{ secrets.ASSEMBLYAI_API_KEY }}
+          HF_HUB_OFFLINE: "1"
+        run: python scripts/ci_conversation_replay.py --allow-cloud --folder "$BENCH_DIR"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conversation-replay-results
+          path: ${{ env.BENCH_DIR }}/conversation-results.json
+          if-no-files-found: warn
