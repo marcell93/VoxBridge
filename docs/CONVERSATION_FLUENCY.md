@@ -1,0 +1,148 @@
+# Conversation fluency: provider selection and next steps
+
+## Architecture audit (2026-12-22)
+
+The merged PR #2 established a reliable Groq Turbo batch default and a much
+faster experimental Soniox path. The latest main adds quiet-turn handling,
+Rioplatense imperative corrections, a narrower software glossary, explicit
+environment opt-in, and an AssemblyAI proof of concept. No current configuration
+is overwritten by this follow-up.
+
+- Soniox performs streaming STT and MT in one session; guarded mode uses local
+  turn detection, confidence checks, and Groq recovery when no audio has been
+  committed. After emitting speech it cannot safely replay the whole turn.
+- AssemblyAI streams STT; its POC translates on final turns using an LLM Gateway
+  or Groq. The agent and regular models have different endpoint behavior.
+  Agent is designed for interactive voice turn-taking; regular is designed
+  for meetings/captions. Both cover Spanish and English. The POC's Groq
+  network request currently blocks the receive loop, needs bounded ordered
+  translation tasks, turn deduplication, reliable cancellation and session
+  recovery before it is a production alternative.
+- Piper can synthesize locally with no per-use API fee. The existing opt-in
+  HTTP PCM endpoint improves time to first audio for multi-sentence text.
+- The Rust echo gate defaults to half-duplex. Playback in one direction
+  blocks capture in the other for the predicted synthesis duration plus
+  250 ms; a genuine interruption can therefore be discarded. A full-duplex
+  trial requires physically isolated headphones and separate virtual routes
+  or effective echo cancellation. Never disable the gate globally without
+  feedback testing.
+- The streaming worker has bounded capture/speech/PCM queues, but no
+  cancellation of already committed audio in the device ring. Long playout
+  queues can obscure otherwise fast STT/MT; measure actual queue age and
+  preserve correct turn order. Do not drop or replay arbitrary words.
+- Existing latency reports stop at synthesized WAV readiness relative to clip
+  end. They exclude microphone/device capture, virtual cable, conferencing
+  software, network to the other participant, and playback. Clip-end can be
+  later than physical end-of-speech. Negative delay is not end-to-end latency.
+- FLEURS is genuinely human **read speech**, not spontaneous conversation.
+  A Groq transcript of a mismatched conversation label is a proxy, not ground
+  truth. WER and target lexical overlap are not translation meaning scores.
+
+## Matched provider comparison
+
+Run 80 distinct public recordings (40 per direction, 40 human and 40 synthetic),
+selected from the verified 1000-recording build. Every clip is sent to each mode
+with identical real-time paced PCM and the same warmed bilingual Piper voices.
+Rotate mode order, score omissions, report connection overhead separately, and
+compare latency on both the full population and jointly completed clips. Start
+with this bounded screen rather than spending on three complete 1000-clip runs.
+
+The explicit CI label `run-provider-comparison` requires same-repo PR to main
+and the repository owner. No ordinary CI sends paid requests. It uses
+`ASSEMBLYAI_API_KEY`, `SONIOX_API_KEY` and `GROQ_API_KEY` only for the paid step.
+AssemblyAI routes explicitly use Groq MT rather than silently depending on
+LLM Gateway access. Soniox guarded uses the latest quiet-input path, with
+speculation disabled. This comparison is of whole configured pipelines, not
+an isolated STT model leaderboard.
+
+Approximate public list rates per open audio-stream hour: Soniox STT+MT
+$0.18 (token-based, approximate), AssemblyAI 3.7 Realtime $0.30 and Realtime
+Agent $0.45 before MT; two always-open directions double these figures.
+Actual Soniox output/context token use, AssemblyAI connection duration, Groq
+MT usage/retries, and any recovery requests affect the bill. This is not an
+invoice. Sources: https://soniox.com/pricing and
+https://www.assemblyai.com/pricing.
+
+## Proposed gates and priorities
+
+1. Keep Groq Turbo as stable default until the experimental alternative
+   completes at least 99% of a larger human/bilingual set, materially improves
+   latency, and preserves meaning (especially names, numbers, negation,
+   times and questions). Inspect failures and blinded human translation review
+   on identical audio. These are proposed engineering gates, not universal
+   conversational thresholds.
+2. If AssemblyAI is competitive, measure Agent `balanced` vs `min_latency`
+   under actual turn pauses; change one parameter at a time. Use explicit MT
+   routes and test LLM Gateway separately if entitled. Agent can suppress
+   background speakers; test multi-speaker inbound calls before using it there.
+3. Prefer committed clauses with enough semantic context over translating
+   every partial. Keep revisions in captions only. Bound recovery and prevent
+   duplicate speech; do not broadcast each call to multiple providers merely
+   to race them unless explicitly configured and justified.
+4. Measure per-direction capture/endpoint/STT/MT/TTS/first PCM/playback clocks.
+   Target p50 <=350 ms and p95 <=800 ms from true speech end to first translated
+   audio on short turns as a starting product gate; also report time from
+   speech onset, p95 playback lag, missed turns and duplicate audio.
+5. Benchmark full-duplex playback and barge-in using isolated headset/virtual
+   routes; implement turn IDs, cancellation of stale queued audio,
+   echo cancellation (or a tested isolated headset mode), and bounded
+   playout age. Measure 10-minute simulated calls with pauses, overlapping
+   speech, quick acknowledgments and reconnects, then a real Windows
+   Slack/Teams call on the target PC.
+6. Provide regional measurements on the user's actual network. AssemblyAI's
+   default host has automatic edge routing, with explicit US/EU pinned hosts
+   for residence policy; Soniox has separate regional endpoints/project keys.
+   Never automatically send credentials or call audio to an unapproved region.
+7. Retain the local pipeline for offline/privacy use. Compare more than one
+   paid route before choosing a default, keep all costs visible, and test voice
+   cloning separately from the shared Piper baseline.
+
+References:
+- https://www.assemblyai.com/docs/voice-agents/best-practices
+- https://www.assemblyai.com/docs/streaming/guides/real_time_translation
+- https://www.assemblyai.com/docs/coding-agent-prompts
+- https://docs.soniox.com/stt/rt/endpoint-detection
+- [Historical baseline and limitations](STREAMING.md)
+
+## Initial provider test and rate-limit diagnosis
+
+[Paired CI run 51090060403](https://github.com/marcell93/VoxBridge/actions/runs/51090060403)
+started on commit `2630363`. At the time of this note, the first three completed
+shards covered 60 distinct clips:
+
+| Mode | Completed | First full WAV p50/p95 after clip end | ASR WER |
+|---|---:|---:|---:|
+| Soniox guarded quiet | 60/60 | 96 / 1376 ms | 8.98% |
+| Soniox human subset | 30/30 | -457 / 1376 ms | 5.63% |
+| Soniox synthetic subset | 30/30 | 235 / 2681 ms | 19.32% |
+| AssemblyAI Agent + Groq | 4/60 | 377 / 577 ms (n=4) | Not comparable |
+| AssemblyAI regular + Groq | 2/60 | 710 / 791 ms (n=2) | Not comparable |
+
+After early successful AssemblyAI connections, the provider rejected subsequent
+session starts. The circuit breaker kept the skipped samples in the denominator;
+those are **not transcription mistakes** and cannot determine provider quality.
+[Diagnostic 51091820630](https://github.com/marcell93/VoxBridge/actions/runs/51091820630)
+confirmed `session-rate-limit` using a sanitized message classifier. AssemblyAI
+documents 5 new sessions per minute on the free plan; account-specific limits
+must be checked in its dashboard. The diagnostic stopped on the first rejection,
+while another shard of the original comparison was still active. Do not run
+both concurrently; wait for active requests and the rate-limit window to clear.
+The new `run-assembly-retest` label launches one paced worker (16 s gap between
+starts; eight matched samples / 16 starts total), with no Soniox charges, and
+stops on account/rate errors. Longer-term, reuse one streaming session per
+direction/model rather than reconnecting for every short clip. This also better
+simulates live calls. No paid plan is required merely to test that design.
+
+Soniox's three slowest cases in the completed subset were Groq recoveries
+(2681, 2868, 3762 ms). Two were low-confidence source transcripts; one was a
+high-confidence source with untranslated output. The latter is a candidate for
+a **translation-only** recovery, avoiding another acoustic decode if validated.
+The current quiet-input branch also raises the local hangover to 1400 ms even
+for normal-level input; the guarded reader awaits previous-turn recovery before
+processing the next buffered turn. These are priority targets for an adaptive
+hangover and bounded/ordered concurrent recovery test. Do not assume that
+shorter silence or skipping ASR improves accuracy without an exact paired test.
+
+**Decision for now:** Soniox guarded + Piper remains the leading *experimental*
+conversation path, Groq hybrid remains stable default. AssemblyAI remains an
+unranked candidate until a complete, properly paced comparison succeeds.
