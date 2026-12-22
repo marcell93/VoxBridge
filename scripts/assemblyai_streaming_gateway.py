@@ -11,7 +11,6 @@ import asyncio
 import json
 import os
 import struct
-import time
 from contextlib import asynccontextmanager
 from urllib.parse import urlencode
 
@@ -19,6 +18,7 @@ import httpx
 from websockets.asyncio.client import connect
 
 from load_env import cloud_opt_in, load_repo_env
+from provider_cooldown import RateLimitCooldown
 from streaming_gateway import CONTEXT_TEXT, MAX_FRAME, SENTENCE
 
 GROQ = "https://api.groq.com/openai/v1"
@@ -32,21 +32,6 @@ FINISH_WAIT_S = 12.0
 MAX_PENDING_MT = 4
 RECENT_TURNS = 64
 
-
-class RateLimitCooldown:
-    """Shared between both directions; skip new MT requests after a 429."""
-    def __init__(self):
-        self.until = 0.0
-
-    def active(self):
-        return time.monotonic() < self.until
-
-    def trip(self, retry_after=None):
-        try:
-            duration = max(30.0, min(300.0, float(retry_after)))
-        except (ValueError, TypeError):
-            duration = 30.0
-        self.until = max(self.until, time.monotonic() + duration)
 
 TARGET_NAMES = {"es": "Spanish", "en": "English"}
 

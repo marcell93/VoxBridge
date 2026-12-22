@@ -18,6 +18,7 @@ from ci_streaming_benchmark import stream_clip
 from ci_streaming_scale import download_models, empty_result, metrics
 from assemblyai_streaming_gateway import handle_client as assembly_client
 from streaming_gateway import soniox_session
+from provider_cooldown import RateLimitCooldown
 from streaming_guard import handle_guarded_client, pooled_groq_fallback, pooled_groq_translate
 
 MODES = ("soniox-guarded", "assembly-agent-groq", "assembly-realtime-groq")
@@ -87,11 +88,13 @@ async def compare(folder, rows, shard, output, keys, *, fluid_pair=False):
                                         speculate_ms=0, quiet_input=True, fluid_turns=fluid,
                                         translate_only=partial(pooled_groq_translate, backup))
 
+        cooldown = RateLimitCooldown()
+
         def handler(mode):
             async def assembly(reader, writer):
                 await assembly_client(reader, writer, keys["assembly"],
                                       speech_model=MODELS[mode], llm_model="gemini-2.5-flash-lite",
-                                      context="software", mt_mode="groq", groq_client=mt)
+                                      context="software", mt_mode="groq", groq_client=mt, cooldown=cooldown)
             if mode in FLUID_MODES:
                 return partial(soniox, fluid=mode == "soniox-fluid")
             return assembly

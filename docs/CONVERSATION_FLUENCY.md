@@ -262,6 +262,9 @@ has a separate `--fluid-turns` / `VOXBRIDGE_SONIOX_FLUID=1` experiment:
   speech. A 429 opens a shared 30–300-second cooldown (numeric Retry-After,
   bounded), without three serial retry attempts. Already-in-flight requests
   cannot be recalled; the native LLM Gateway/auto path is not redesigned.
+  The local cloud HTTP gateway applies the same cooldown per STT/MT route
+  independently, so throttled retranscription does not prevent available
+  translation-only recovery and vice versa.
 - Rust uploads the activation frame instead of discarding it. Separate
   loopback ports can be selected per speaking direction, allowing a future
   asymmetric provider experiment without changing the common default port.
@@ -293,7 +296,7 @@ is still explicit, not auto-routed between regions.
 
 ### Validation and next paid measurement
 
-Offline tests: 95 Python and 67 Rust tests passed, including normal turn
+Offline tests: 96 Python and 67 Rust tests passed, including normal turn
 closure at 600 ms, quiet closure at 1,400 ms, next-turn capture during a
 blocked recovery, ordered output, translation-only recovery and its failure
 path, no retry storm after a mocked 429, and the activation PCM frame.
