@@ -19,6 +19,17 @@ pub struct SynthesizedAudio {
 #[async_trait]
 pub trait TextToSpeech: Send + Sync {
     async fn synthesize(&self, text: &str, language: &str) -> Result<SynthesizedAudio>;
+
+    /// Produce complete PCM chunks in order. Non-streaming engines retain their
+    /// original behavior and deliver one chunk. A streaming error never retries.
+    async fn synthesize_chunks(
+        &self,
+        text: &str,
+        language: &str,
+        sink: &mut (dyn FnMut(SynthesizedAudio) -> Result<()> + Send),
+    ) -> Result<()> {
+        sink(self.synthesize(text, language).await?)
+    }
 }
 
 /// Generates a short beep / silence so virtual routing can be tested without models.
@@ -152,6 +163,7 @@ impl TextToSpeech for PiperTts {
 pub struct HttpTts {
     client: reqwest::Client,
     endpoint: String,
+    streaming: bool,
 }
 
 impl HttpTts {
@@ -167,6 +179,7 @@ impl HttpTts {
                 .build()
                 .context("build TTS HTTP client")?,
             endpoint,
+            streaming: providers.tts == "http-stream",
         })
     }
 }
@@ -174,6 +187,18 @@ impl HttpTts {
 #[async_trait]
 impl TextToSpeech for HttpTts {
     async fn synthesize(&self, text: &str, language: &str) -> Result<SynthesizedAudio> {
+        if self.streaming {
+            let mut samples = Vec::new();
+            self.synthesize_chunks(text, language, &mut |audio| {
+                samples.extend(audio.samples);
+                Ok(())
+            })
+            .await?;
+            return Ok(SynthesizedAudio {
+                samples,
+                sample_rate: PIPELINE_SAMPLE_RATE,
+            });
+        }
         // If calibration built a speaker reference, pass it so a clone TTS can use it.
         let speaker = std::path::Path::new("voxbridge-voice-ref.wav");
         let mut body = serde_json::json!({ "text": text, "language": language });
@@ -217,6 +242,120 @@ impl TextToSpeech for HttpTts {
             sample_rate: PIPELINE_SAMPLE_RATE,
         })
     }
+    async fn synthesize_chunks(
+        &self,
+        text: &str,
+        language: &str,
+        sink: &mut (dyn FnMut(SynthesizedAudio) -> Result<()> + Send),
+    ) -> Result<()> {
+        if !self.streaming {
+            return sink(self.synthesize(text, language).await?);
+        }
+        let mut response = self
+            .client
+            .post(&self.endpoint)
+            .json(&serde_json::json!({"text": text, "language": language}))
+            .send()
+            .await
+            .context("streaming TTS HTTP request failed")?
+            .error_for_status()?;
+        if response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            != Some("application/x-voxbridge-pcm")
+        {
+            bail!("unexpected TTS stream content type");
+        }
+        let rate: u32 = response
+            .headers()
+            .get("x-voxbridge-sample-rate")
+            .context("missing TTS stream sample rate")?
+            .to_str()?
+            .parse()?;
+        let mut frames = PcmFrames::new(rate)?;
+        while let Some(bytes) = response.chunk().await? {
+            for pcm in frames.ingest(&bytes)? {
+                let native = i16_le_bytes_to_f32(&pcm);
+                let samples = if rate == PIPELINE_SAMPLE_RATE {
+                    native
+                } else {
+                    crate::audio::bridge::downmix_and_resample(
+                        &native,
+                        1,
+                        rate,
+                        PIPELINE_SAMPLE_RATE,
+                    )?
+                };
+                sink(SynthesizedAudio {
+                    samples,
+                    sample_rate: PIPELINE_SAMPLE_RATE,
+                })?;
+            }
+        }
+        frames.finish()
+    }
+}
+
+/// Bounded, fragmentation-safe parser for the explicit Piper PCM protocol.
+struct PcmFrames {
+    bytes: Vec<u8>,
+    limit: usize,
+    total: usize,
+    total_limit: usize,
+    ended: bool,
+}
+
+impl PcmFrames {
+    fn new(rate: u32) -> Result<Self> {
+        if !(8000..=48000).contains(&rate) {
+            bail!("invalid PCM stream rate");
+        }
+        Ok(Self {
+            bytes: Vec::new(),
+            limit: rate as usize * 2 * 30,
+            total: 0,
+            total_limit: rate as usize * 2 * 120,
+            ended: false,
+        })
+    }
+
+    fn ingest(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if (self.ended && !data.is_empty())
+            || self.bytes.len() + data.len() > self.total_limit + 4096
+        {
+            bail!("invalid or oversized PCM stream");
+        }
+        self.bytes.extend_from_slice(data);
+        let mut ready = Vec::new();
+        while self.bytes.len() >= 4 {
+            let size = u32::from_le_bytes(self.bytes[..4].try_into()?) as usize;
+            if size == 0 {
+                self.bytes.drain(..4);
+                self.ended = true;
+                if !self.bytes.is_empty() {
+                    bail!("trailing data after PCM stream EOF");
+                }
+                break;
+            }
+            if size % 2 != 0 || size > self.limit || self.total + size > self.total_limit {
+                bail!("invalid PCM stream frame length");
+            }
+            if self.bytes.len() < 4 + size {
+                break;
+            }
+            ready.push(self.bytes.drain(..4 + size).skip(4).collect());
+            self.total += size;
+        }
+        Ok(ready)
+    }
+
+    fn finish(self) -> Result<()> {
+        if !self.ended || self.total == 0 || !self.bytes.is_empty() {
+            bail!("truncated or empty PCM stream");
+        }
+        Ok(())
+    }
 }
 
 /// Build a TTS backend from configuration.
@@ -224,7 +363,7 @@ pub fn build_tts(providers: &ProviderConfig) -> Result<Box<dyn TextToSpeech>> {
     match providers.tts.as_str() {
         "dummy" => Ok(Box::new(DummyTts::new())),
         "piper" => Ok(Box::new(PiperTts::from_config(providers)?)),
-        "http" => Ok(Box::new(HttpTts::from_config(providers)?)),
+        "http" | "http-stream" => Ok(Box::new(HttpTts::from_config(providers)?)),
         other => bail!("unknown TTS provider: {other}"),
     }
 }
@@ -278,5 +417,64 @@ mod tests {
         let bytes = (i16::MAX / 2).to_le_bytes();
         let v = i16_le_bytes_to_f32(&bytes);
         assert!((v[0] - 0.5).abs() < 0.01);
+    }
+    #[test]
+    fn pcm_stream_accepts_fragmented_header_data_and_eof() {
+        let mut frames = PcmFrames::new(16000).unwrap();
+        assert!(frames.ingest(&[4, 0]).unwrap().is_empty());
+        assert!(frames.ingest(&[0, 0, 1]).unwrap().is_empty());
+        assert_eq!(
+            frames.ingest(&[0, 2, 0, 0, 0]).unwrap(),
+            vec![vec![1, 0, 2, 0]]
+        );
+        assert!(frames.ingest(&[0, 0]).unwrap().is_empty());
+        frames.finish().unwrap();
+    }
+
+    #[test]
+    fn pcm_stream_rejects_truncation_and_invalid_sizes() {
+        let mut frames = PcmFrames::new(16000).unwrap();
+        assert!(frames.ingest(&[3, 0, 0, 0]).is_err());
+        let mut frames = PcmFrames::new(16000).unwrap();
+        frames.ingest(&[4, 0, 0, 0, 1, 0]).unwrap();
+        assert!(frames.finish().is_err());
+        let mut frames = PcmFrames::new(16000).unwrap();
+        assert!(frames.ingest(&[0, 0, 0, 0, 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn chunk_reaches_sink_before_http_response_ends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (delivered, mut delivery) = tokio::sync::mpsc::channel(2);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            socket.read(&mut request).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-voxbridge-pcm\r\nX-VoxBridge-Sample-Rate: 16000\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n\x04\0\0\0\x01\0\x02\0\r\n").await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), delivery.recv())
+                    .await
+                    .unwrap(),
+                Some(2)
+            );
+            socket
+                .write_all(b"4\r\n\0\0\0\0\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let tts = HttpTts {
+            client: reqwest::Client::new(),
+            endpoint: format!("http://{addr}/v1/tts-stream"),
+            streaming: true,
+        };
+        tts.synthesize_chunks("hello", "en", &mut |audio| {
+            delivered.try_send(audio.samples.len())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Warm Piper TTS HTTP server for VoxBridge (keeps the voice loaded in memory).
 
-POST /v1/tts  JSON {"text":"...","language":"en"}  → raw PCM s16le mono @ voice sample rate
+POST /v1/tts  JSON {"text":"...","language":"en"}  → mono PCM16 WAV at the voice sample rate
 GET  /health
 """
 
@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import io
 import os
+import struct
 import wave
-from functools import lru_cache
+from threading import Lock
 
-from fastapi import FastAPI
-from fastapi.responses import Response
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 import uvicorn
 
@@ -23,25 +24,31 @@ MODEL = os.environ.get(
 )
 
 app = FastAPI(title="VoxBridge Piper TTS")
-_voice = None
-_sample_rate = 22050
+_load_lock = Lock()
+_voices = {}
+MODELS = {"en": MODEL}
+if os.environ.get("VOXBRIDGE_PIPER_MODEL_ES"):
+    MODELS["es"] = os.environ["VOXBRIDGE_PIPER_MODEL_ES"]
 
 
-def get_voice():
-    global _voice, _sample_rate
-    if _voice is None:
-        from piper import PiperVoice
+def get_voice(language="en"):
+    model = MODELS.get(language, MODEL)
+    with _load_lock:
+        if model not in _voices:
+            import onnxruntime as ort
 
-        print(f"Loading Piper voice: {MODEL}")
-        _voice = PiperVoice.load(MODEL)
-        _sample_rate = int(getattr(_voice, "config", None) and getattr(_voice.config, "sample_rate", 22050) or 22050)
-        # piper-tts API variants
-        try:
-            _sample_rate = int(_voice.config.sample_rate)
-        except Exception:
-            pass
-        print(f"Piper ready @ {_sample_rate} Hz")
-    return _voice
+            ort.disable_telemetry_events()
+            try:
+                from piper_tts import PiperVoice
+            except ImportError:
+                from piper import PiperVoice
+
+            print(f"Loading Piper voice: {model}")
+            voice = PiperVoice.load(model)
+            rate = int(getattr(getattr(voice, "config", None), "sample_rate", 22050))
+            _voices[model] = (voice, rate)
+            print(f"Piper ready @ {rate} Hz")
+    return _voices[model]
 
 
 class TtsRequest(BaseModel):
@@ -51,8 +58,10 @@ class TtsRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    get_voice()
-    return {"ok": True, "model": MODEL, "sample_rate": _sample_rate}
+    _, rate = get_voice()
+    for lang in MODELS:
+        get_voice(lang)
+    return {"ok": True, "model": MODEL, "sample_rate": rate, "languages": sorted(MODELS)}
 
 
 @app.post("/v1/tts")
@@ -61,14 +70,14 @@ def tts(req: TtsRequest):
     if not text:
         return Response(content=b"", media_type="application/octet-stream")
 
-    voice = get_voice()
+    voice, sample_rate = get_voice(req.language)
     buf = io.BytesIO()
     # piper-tts: synthesize returns audio chunks or write to wav
     try:
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
-            wf.setframerate(_sample_rate)
+            wf.setframerate(sample_rate)
             # Newer piper-tts API
             if hasattr(voice, "synthesize"):
                 for chunk in voice.synthesize(text):
@@ -85,12 +94,44 @@ def tts(req: TtsRequest):
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
-            wf.setframerate(_sample_rate)
+            wf.setframerate(sample_rate)
             voice.synthesize_wav(text, wf)
 
     raw = buf.getvalue()
-    # Strip WAV header → raw PCM for VoxBridge HttpTts (also accepts RIFF)
     return Response(content=raw, media_type="audio/wav")
+
+
+@app.post("/v1/tts-stream")
+def tts_stream(req: TtsRequest):
+    """Length-framed native PCM; release each Piper sentence as soon as ready.
+
+    Only the modern Piper chunk API is supported on this explicit endpoint.
+    Each frame is u32 LE byte length + S16LE samples; zero length is EOF.
+    The client must reject a truncated response rather than replaying speech.
+    """
+    text = (req.text or "").strip()
+    if not text or len(text) > 4000:
+        raise HTTPException(400, "expected 1–4000 text characters")
+    voice, rate = get_voice(req.language)
+    if not hasattr(voice, "synthesize"):
+        raise HTTPException(501, "streaming needs modern Piper")
+    if not 8000 <= rate <= 48000:
+        raise HTTPException(503, "unsupported voice sample rate")
+
+    def frames():
+        for chunk in voice.synthesize(text):
+            audio = getattr(chunk, "audio_int16_bytes", None)
+            if audio is None and hasattr(chunk, "audio_int16"):
+                audio = chunk.audio_int16.tobytes()
+            if not audio:
+                continue
+            if len(audio) % 2 or len(audio) > rate * 2 * 30:
+                raise RuntimeError("invalid Piper PCM frame")
+            yield struct.pack("<I", len(audio)) + audio
+        yield struct.pack("<I", 0)
+
+    return StreamingResponse(frames(), media_type="application/x-voxbridge-pcm",
+                             headers={"X-VoxBridge-Sample-Rate": str(rate)})
 
 
 if __name__ == "__main__":

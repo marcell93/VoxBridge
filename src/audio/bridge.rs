@@ -22,6 +22,11 @@ use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Match the local VAD cadence and keep the existing 3.2 s backlog budget.
+pub const CAPTURE_CHUNK_MS: usize = 20;
+pub const CAPTURE_QUEUE_LEN: usize = 3_200 / CAPTURE_CHUNK_MS;
+const CHUNK_SAMPLES: usize = PIPELINE_SAMPLE_RATE as usize * CAPTURE_CHUNK_MS / 1000;
+
 /// A mono PCM chunk at the pipeline sample rate (16 kHz).
 #[derive(Debug, Clone)]
 pub struct CapturedChunk {
@@ -93,9 +98,9 @@ pub fn play_test_tone(output_name: Option<&str>, seconds: f32, freq_hz: f32) -> 
             move |data: &mut [i16], _| {
                 for frame_samples in data.chunks_mut(channels) {
                     let t = frame as f32 / sample_rate as f32;
-                    let sample =
-                        ((2.0 * std::f32::consts::PI * freq_hz * t).sin() * 0.7 * i16::MAX as f32)
-                            as i16;
+                    let sample = ((2.0 * std::f32::consts::PI * freq_hz * t).sin()
+                        * 0.7
+                        * i16::MAX as f32) as i16;
                     for s in frame_samples.iter_mut() {
                         *s = sample;
                     }
@@ -153,7 +158,7 @@ impl AudioBridge {
             SampleFormat::F32 => device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
-                    push_mono_frames(&mut producer, data, channels, &overrun_cb);
+                    push_mono_frames(&mut producer, data, channels, &overrun_cb, |s| s);
                 },
                 err_fn,
                 None,
@@ -161,15 +166,9 @@ impl AudioBridge {
             SampleFormat::I16 => device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
-                    // Convert on stack-sized chunks without heap alloc in callback:
-                    // write into a fixed local buffer then push.
-                    const MAX: usize = 4096;
-                    let mut buf = [0.0f32; MAX];
-                    let n = data.len().min(MAX);
-                    for (i, s) in data.iter().take(n).enumerate() {
-                        buf[i] = *s as f32 / i16::MAX as f32;
-                    }
-                    push_mono_frames(&mut producer, &buf[..n], channels, &overrun_cb);
+                    push_mono_frames(&mut producer, data, channels, &overrun_cb, |s| {
+                        s as f32 / i16::MAX as f32
+                    });
                 },
                 err_fn,
                 None,
@@ -177,13 +176,9 @@ impl AudioBridge {
             SampleFormat::U16 => device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
-                    const MAX: usize = 4096;
-                    let mut buf = [0.0f32; MAX];
-                    let n = data.len().min(MAX);
-                    for (i, s) in data.iter().take(n).enumerate() {
-                        buf[i] = (*s as f32 / u16::MAX as f32) * 2.0 - 1.0;
-                    }
-                    push_mono_frames(&mut producer, &buf[..n], channels, &overrun_cb);
+                    push_mono_frames(&mut producer, data, channels, &overrun_cb, |s| {
+                        (s as f32 / u16::MAX as f32) * 2.0 - 1.0
+                    });
                 },
                 err_fn,
                 None,
@@ -217,8 +212,18 @@ impl AudioBridge {
     pub fn start_playback(
         output_name: Option<&str>,
         ring_capacity: usize,
+        pcm_rx: mpsc::Receiver<Vec<f32>>,
+        running: Arc<AtomicBool>,
+    ) -> Result<Stream> {
+        Self::playback(output_name, ring_capacity, pcm_rx, running, false)
+    }
+
+    pub(crate) fn playback(
+        output_name: Option<&str>,
+        ring_capacity: usize,
         mut pcm_rx: mpsc::Receiver<Vec<f32>>,
         running: Arc<AtomicBool>,
+        continuous: bool,
     ) -> Result<Stream> {
         let host = cpal::default_host();
         let (device, supported) = resolve_output_device(&host, output_name)?;
@@ -246,7 +251,7 @@ impl AudioBridge {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    fill_interleaved(&mut consumer, data, channels, &underrun_cb);
+                    fill_interleaved(&mut consumer, data, channels, &underrun_cb, |s| s);
                 },
                 err_fn,
                 None,
@@ -254,16 +259,9 @@ impl AudioBridge {
             SampleFormat::I16 => device.build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
-                    const MAX: usize = 4096;
-                    let mut tmp = [0.0f32; MAX];
-                    let n = data.len().min(MAX);
-                    fill_interleaved(&mut consumer, &mut tmp[..n], channels, &underrun_cb);
-                    for (i, s) in tmp[..n].iter().enumerate() {
-                        data[i] = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    }
-                    for s in data.iter_mut().skip(n) {
-                        *s = 0;
-                    }
+                    fill_interleaved(&mut consumer, data, channels, &underrun_cb, |s| {
+                        (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+                    });
                 },
                 err_fn,
                 None,
@@ -291,7 +289,16 @@ impl AudioBridge {
                             if chunk.is_empty() {
                                 continue;
                             }
-                            match resample_mono(&mut resampler, &chunk) {
+                            // Mic passthrough and the mixer send continuous 20 ms frames.
+                            // An arbitrary-length TTS clip needs its filter tail flushed.
+                            let finite = !continuous || chunk.len() % CHUNK_SAMPLES != 0;
+                            match resample_mono(
+                                &mut resampler,
+                                &chunk,
+                                PIPELINE_SAMPLE_RATE,
+                                device_rate,
+                                finite,
+                            ) {
                                 Ok(resampled) => {
                                     let mut written = 0;
                                     while written < resampled.len()
@@ -323,62 +330,57 @@ impl AudioBridge {
     }
 }
 
-fn push_mono_frames<P>(
+// Convert directly in the callback. A fixed-size scratch buffer used to drop
+// everything beyond 4096 interleaved samples on integer devices.
+fn push_mono_frames<P, T: Copy>(
     producer: &mut P,
-    interleaved: &[f32],
+    interleaved: &[T],
     channels: usize,
     overrun: &AtomicU64,
+    convert: impl Fn(T) -> f32,
 ) where
     P: Producer<Item = f32>,
 {
     if channels == 0 {
         return;
     }
-    // Average channels without allocating: process frame-by-frame.
-    let frames = interleaved.len() / channels;
-    for frame_idx in 0..frames {
-        let base = frame_idx * channels;
-        let mut sum = 0.0f32;
-        for c in 0..channels {
-            sum += interleaved[base + c];
-        }
-        let mono = sum / channels as f32;
+    let mut lost = 0;
+    for frame in interleaved.chunks_exact(channels) {
+        let mono = frame.iter().copied().map(&convert).sum::<f32>() / channels as f32;
         if producer.try_push(mono).is_err() {
-            overrun.fetch_add(1, Ordering::Relaxed);
+            lost += 1;
         }
+    }
+    if lost > 0 {
+        overrun.fetch_add(lost, Ordering::Relaxed);
     }
 }
 
-fn fill_interleaved<C>(
+fn fill_interleaved<C, T: Copy>(
     consumer: &mut C,
-    out: &mut [f32],
+    out: &mut [T],
     channels: usize,
     underrun: &AtomicU64,
+    convert: impl Fn(f32) -> T,
 ) where
     C: Consumer<Item = f32>,
 {
     if channels == 0 {
-        out.fill(0.0);
+        out.fill(convert(0.0));
         return;
     }
-    let frames = out.len() / channels;
-    for frame_idx in 0..frames {
-        let sample = match consumer.try_pop() {
-            Some(s) => s,
-            None => {
-                underrun.fetch_add(1, Ordering::Relaxed);
-                0.0
-            }
-        };
-        let base = frame_idx * channels;
-        for c in 0..channels {
-            out[base + c] = sample;
-        }
+    let mut empty = 0;
+    let mut frames = out.chunks_exact_mut(channels);
+    for frame in &mut frames {
+        let sample = consumer.try_pop().unwrap_or_else(|| {
+            empty += 1;
+            0.0
+        });
+        frame.fill(convert(sample));
     }
-    // Clear any remainder samples.
-    let used = frames * channels;
-    for s in out.iter_mut().skip(used) {
-        *s = 0.0;
+    frames.into_remainder().fill(convert(0.0));
+    if empty > 0 {
+        underrun.fetch_add(empty, Ordering::Relaxed);
     }
 }
 
@@ -390,34 +392,32 @@ fn drain_and_resample(
     overrun: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut resampler = build_resampler(device_rate, PIPELINE_SAMPLE_RATE)?;
-    let chunk_frames = (PIPELINE_SAMPLE_RATE as usize) / 10; // 100 ms at 16 kHz
-    let input_needed = resampler.input_frames_next();
-    let mut gather = Vec::with_capacity(input_needed);
-    let mut pending_out = Vec::new();
+    let mut gather = vec![0.0; resampler.input_frames_next()];
+    let mut filled = 0;
+    let mut output = resampler.output_buffer_allocate(true);
+    let mut pending = Vec::with_capacity(CHUNK_SAMPLES);
     let mut sequence = 0u64;
 
     while running.load(Ordering::Relaxed) {
-        let mut got_any = false;
-        while gather.len() < input_needed {
-            match consumer.try_pop() {
-                Some(s) => {
-                    gather.push(s);
-                    got_any = true;
-                }
-                None => break,
+        let read = consumer.pop_slice(&mut gather[filled..]);
+        filled += read;
+        if filled < gather.len() {
+            if read == 0 {
+                thread::sleep(Duration::from_millis(2));
             }
+            continue;
         }
-
-        if gather.len() >= input_needed {
-            let to_process: Vec<f32> = gather.drain(..input_needed).collect();
-            let resampled = resample_mono(&mut resampler, &to_process)?;
-            pending_out.extend(resampled);
-
-            while pending_out.len() >= chunk_frames {
-                let chunk: Vec<f32> = pending_out.drain(..chunk_frames).collect();
+        filled = 0;
+        let (_, produced) = resampler.process_into_buffer(&[&gather], &mut output, None)?;
+        let mut samples = &output[0][..produced];
+        while !samples.is_empty() {
+            let n = samples.len().min(CHUNK_SAMPLES - pending.len());
+            pending.extend_from_slice(&samples[..n]);
+            samples = &samples[n..];
+            if pending.len() == CHUNK_SAMPLES {
                 sequence = sequence.wrapping_add(1);
                 let msg = CapturedChunk {
-                    samples: chunk,
+                    samples: std::mem::replace(&mut pending, Vec::with_capacity(CHUNK_SAMPLES)),
                     sample_rate: PIPELINE_SAMPLE_RATE,
                     sequence,
                 };
@@ -425,10 +425,6 @@ fn drain_and_resample(
                     return Ok(());
                 }
             }
-            // Update for next iteration (variable for some resamplers).
-            let _ = resampler.input_frames_next();
-        } else if !got_any {
-            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -462,36 +458,42 @@ fn build_resampler(from_hz: u32, to_hz: u32) -> Result<SincFixedIn<f32>> {
     .context("failed to create rubato resampler")
 }
 
-fn resample_mono(resampler: &mut SincFixedIn<f32>, input: &[f32]) -> Result<Vec<f32>> {
-    let needed = resampler.input_frames_next();
-    if needed == 0 {
-        return Ok(Vec::new());
+fn resample_mono(
+    resampler: &mut SincFixedIn<f32>,
+    input: &[f32],
+    from_hz: u32,
+    to_hz: u32,
+    finite: bool,
+) -> Result<Vec<f32>> {
+    let expected = (input.len() as u64 * u64::from(to_hz)).div_ceil(u64::from(from_hz)) as usize;
+    let mut scratch = resampler.output_buffer_allocate(true);
+    let mut output = Vec::with_capacity(expected);
+    let window_size = resampler.input_frames_next();
+    for window in input.chunks(window_size) {
+        let (_, n) = if window.len() == window_size {
+            resampler.process_into_buffer(&[window], &mut scratch, None)?
+        } else {
+            resampler.process_partial_into_buffer(Some(&[window]), &mut scratch, None)?
+        };
+        let take = if finite {
+            n.min(expected - output.len())
+        } else {
+            n
+        };
+        output.extend_from_slice(&scratch[0][..take]);
     }
-    if input.len() < needed {
-        // Pad with silence only for offline/test helpers. Streaming capture
-        // always feeds exact `input_frames_next()` windows via the drain loop.
-        let mut padded = input.to_vec();
-        padded.resize(needed, 0.0);
-        let waves = [padded.as_slice()];
-        let out = resampler
-            .process(&waves, None)
-            .context("rubato process (padded)")?;
-        return Ok(out.into_iter().next().unwrap_or_default());
-    }
-
-    // Process exact windows; any trailing remainder is the caller's responsibility.
-    let mut output = Vec::new();
-    let mut offset = 0;
-    while offset + needed <= input.len() {
-        let window = &input[offset..offset + needed];
-        let waves = [window];
-        let out = resampler
-            .process(&waves, None)
-            .context("rubato process")?;
-        if let Some(ch) = out.into_iter().next() {
-            output.extend(ch);
+    if finite {
+        // The sinc filter holds back input near the boundary. Feed silence only
+        // at the end of a clip, then remove padding before playback.
+        while output.len() < expected {
+            let (_, n) =
+                resampler.process_partial_into_buffer::<&[f32], _>(None, &mut scratch, None)?;
+            if n == 0 {
+                bail!("resampler produced no output while flushing");
+            }
+            output.extend_from_slice(&scratch[0][..n.min(expected - output.len())]);
         }
-        offset += needed;
+        resampler.reset();
     }
     Ok(output)
 }
@@ -515,17 +517,81 @@ pub fn downmix_and_resample(
     from_hz: u32,
     to_hz: u32,
 ) -> Result<Vec<f32>> {
-    let mono = to_mono(interleaved, channels);
     if from_hz == to_hz {
-        return Ok(mono);
+        return Ok(to_mono(interleaved, channels));
     }
     let mut resampler = build_resampler(from_hz, to_hz)?;
-    resample_mono(&mut resampler, &mono)
+    let mono;
+    let input = if channels <= 1 {
+        interleaved
+    } else {
+        mono = to_mono(interleaved, channels);
+        &mono
+    };
+    resample_mono(&mut resampler, input, from_hz, to_hz, true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_callbacks_cover_large_multichannel_buffers_and_count_missing_frames() {
+        let (mut tx, mut rx) = HeapRb::<f32>::new(2000).split();
+        let lost = AtomicU64::new(0);
+        let empty = AtomicU64::new(0);
+        let input = [3i16, 6, 9].repeat(2002);
+        push_mono_frames(&mut tx, &input, 3, &lost, |s| s as f32);
+        assert_eq!(lost.load(Ordering::Relaxed), 2);
+        let mut output = vec![-1i16; 6004];
+        fill_interleaved(&mut rx, &mut output, 3, &empty, |s| s as i16);
+        assert!(output[..6000].iter().all(|&s| s == 6));
+        assert_eq!(output[6000..], [0; 4]);
+        assert_eq!(empty.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn capture_releases_one_vad_frame_at_a_time() {
+        // Include the filter startup window. 60 ms of input cannot fill a
+        // 100 ms batch, but must release the first two frames immediately.
+        let (mut producer, consumer) = HeapRb::<f32>::new(2880).split();
+        producer.push_slice(&[0.25; 2880]);
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = running.clone();
+        let (tx, mut rx) = mpsc::channel(CAPTURE_QUEUE_LEN);
+        let worker = thread::spawn(move || {
+            drain_and_resample(consumer, 48_000, tx, flag, Arc::new(AtomicU64::new(0)))
+        });
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            (rx.recv().await, rx.recv().await)
+        })
+        .await;
+        running.store(false, Ordering::Relaxed);
+        drop(rx);
+        worker.join().unwrap().unwrap();
+        let (first, second) = result.unwrap();
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!((first.sequence, second.sequence), (1, 2));
+        assert_eq!((first.samples.len(), second.samples.len()), (320, 320));
+        assert_eq!(CAPTURE_QUEUE_LEN * CHUNK_SAMPLES, 51_200);
+        assert!(second.samples.iter().all(|x| (x - 0.25).abs() < 0.001));
+    }
+
+    #[test]
+    fn short_and_unaligned_clips_keep_the_end_of_the_signal() {
+        for (from, to) in [(22050, 16000), (16000, 48000), (48000, 16000)] {
+            let block = (from / 50) as usize;
+            for size in [0, 10, block, block + 100, block * 3 - 1] {
+                let mut input = vec![0.0; size];
+                input[size.saturating_sub(20)..].fill(0.5);
+                let pcm = downmix_and_resample(&input, 1, from, to).unwrap();
+                assert_eq!(pcm.len(), (size * to as usize).div_ceil(from as usize));
+                if size > 0 {
+                    assert!(pcm.iter().rev().take(64).any(|s| *s > 0.25));
+                }
+            }
+        }
+    }
 
     #[test]
     fn frame_mono_splits_exact_frames() {
@@ -539,9 +605,7 @@ mod tests {
     #[test]
     fn resample_48k_to_16k_reduces_length() {
         // ~100 ms of 48 kHz mono sine-ish noise.
-        let input: Vec<f32> = (0..4800)
-            .map(|i| (i as f32 * 0.01).sin() * 0.2)
-            .collect();
+        let input: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.01).sin() * 0.2).collect();
         let out = downmix_and_resample(&input, 1, 48_000, 16_000).expect("resample");
         // Expect roughly 1600 samples (+/- resampler latency padding).
         assert!(out.len() > 1000, "got {} samples", out.len());

@@ -1,0 +1,60 @@
+name: Audio performance and tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install headless test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+          python -m pip install numpy fastapi uvicorn python-multipart httpx "websockets==16.0"
+      - name: Check HTTP contracts, scoring and regression detection
+        run: python -m unittest discover -s tests -v
+      - name: Check audio fidelity and turn timing
+        run: cargo test --locked --release --no-default-features
+      - name: Check out the PR base for a same-runner comparison
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base-revision
+          persist-credentials: false
+      - name: Build the same benchmark against both revisions
+        run: |
+          cargo build --locked --release --no-default-features --example bench_audio
+          if [[ -d base-revision ]]; then
+            mkdir -p base-revision/examples
+            cp examples/bench_audio.rs base-revision/examples/
+            (cd base-revision && cargo build --locked --release --no-default-features --example bench_audio)
+          fi
+      - name: Measure eight seconds of synthetic PCM
+        run: |
+          if [[ -d base-revision ]]; then
+            base-revision/target/release/examples/bench_audio > base.json
+          fi
+          target/release/examples/bench_audio > candidate.json
+          python scripts/report_audio.py candidate.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-timings
+          path: |
+            candidate.json
+            base.json

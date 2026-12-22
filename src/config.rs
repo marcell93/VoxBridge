@@ -97,14 +97,14 @@ pub struct LanguageConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderConfig {
-    /// STT backend: "dummy" | "http" | "whisper-local" (feature-gated).
+    /// STT backend: "dummy" | "http" | "whisper-local" | "soniox".
     pub stt: String,
     /// Optional HTTP endpoint for STT (OpenAI-compatible Whisper API).
     pub stt_endpoint: Option<String>,
     /// Optional API key for STT HTTP provider.
     pub stt_api_key: Option<String>,
 
-    /// Translator backend: "dummy" | "http" | "ollama".
+    /// Translator backend: "dummy" | "http" | "ollama" | "streaming".
     pub translator: String,
     /// Optional HTTP endpoint for translation.
     pub translator_endpoint: Option<String>,
@@ -113,7 +113,7 @@ pub struct ProviderConfig {
     /// Model name for Ollama / OpenAI-compatible chat translation.
     pub translator_model: Option<String>,
 
-    /// TTS backend: "dummy" | "piper" | "http".
+    /// TTS backend: "dummy" | "piper" | "http" | "http-stream".
     pub tts: String,
     /// Piper binary path (used when tts = "piper").
     pub piper_bin: Option<String>,
@@ -367,14 +367,14 @@ impl Config {
         validate_provider(
             "stt",
             &self.providers.stt,
-            &["dummy", "http", "whisper-local"],
+            &["dummy", "http", "whisper-local", "soniox"],
         )?;
         validate_provider(
             "translator",
             &self.providers.translator,
-            &["dummy", "http", "ollama"],
+            &["dummy", "http", "ollama", "streaming"],
         )?;
-        validate_provider("tts", &self.providers.tts, &["dummy", "piper", "http"])?;
+        validate_provider("tts", &self.providers.tts, &["dummy", "piper", "http", "http-stream"])?;
 
         if !(0.0..=1.0).contains(&self.vad.energy_threshold) {
             bail!("vad.energy_threshold must be in [0.0, 1.0]");
@@ -404,6 +404,19 @@ impl Config {
             bail!("audio.output_gain must be >= 0");
         }
 
+        if (self.providers.stt == "soniox") != (self.providers.translator == "streaming") {
+            bail!("soniox STT and streaming translation must be configured together");
+        }
+        if self.providers.stt == "soniox" {
+            let pair = (self.languages.source.as_str(), self.languages.target.as_str());
+            if !matches!(pair, ("es", "en") | ("en", "es")) {
+                bail!("soniox streaming currently supports es/en only");
+            }
+            if self.audio.mic_passthrough {
+                bail!("disable mic_passthrough when using soniox streaming");
+            }
+        }
+
         if self.providers.stt == "http" && self.providers.stt_endpoint.is_none() {
             bail!("providers.stt_endpoint is required when stt = \"http\"");
         }
@@ -418,8 +431,8 @@ impl Config {
         if self.providers.tts == "piper" && self.providers.piper_model.is_none() {
             bail!("providers.piper_model is required when tts = \"piper\"");
         }
-        if self.providers.tts == "http" && self.providers.tts_endpoint.is_none() {
-            bail!("providers.tts_endpoint is required when tts = \"http\"");
+        if matches!(self.providers.tts.as_str(), "http" | "http-stream") && self.providers.tts_endpoint.is_none() {
+            bail!("providers.tts_endpoint is required for HTTP TTS");
         }
 
         #[cfg(not(feature = "whisper-local"))]
@@ -472,6 +485,20 @@ mod tests {
         assert!(!cfg.pipeline.partial_transcripts);
         assert!(cfg.features.subtitles);
         assert!(!cfg.audio.mic_passthrough);
+    }
+
+    #[test]
+    fn validate_streaming_pair_and_capture_privacy_configuration() {
+        let config = Config::parse_toml(include_str!("../configs/streaming-cpu.toml")).unwrap();
+        let mut invalid = config.clone();
+        invalid.providers.translator = "http".into();
+        assert!(invalid.validate().is_err());
+        let mut invalid = config.clone();
+        invalid.audio.mic_passthrough = true;
+        assert!(invalid.validate().is_err());
+        let mut invalid = config;
+        invalid.languages.target = "fr".into();
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

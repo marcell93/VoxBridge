@@ -23,6 +23,17 @@ For Spanish-to-English calls on a CPU, see the [local CPU profile](docs/LOCAL_CP
 It uses the existing Whisper, OPUS-MT and Piper servers and emits final subtitles
 without repeatedly decoding the same audio.
 
+[Recommended hybrid mode](docs/CLOUD.md): Groq Turbo STT + Groq translation + local
+Piper, using your own API key (explicit cloud opt-in required to run the gateway).
+In the measured synthetic A/B test, this reduced median services latency by 45%
+and WER by 75% compared with the local CPU stack. New configs use the hybrid
+profile; existing configs are untouched. Use `init-config --profile local` for
+the free/offline stack, or `--profile dummy` for routing tests.
+
+[Measure latency and speech accuracy](docs/PERFORMANCE.md) on the same Spanish
+recordings across model changes, or run the hardware-free audio benchmark
+with `cargo run --locked --release --no-default-features --example bench_audio`.
+
 ## Install (Windows / macOS / Linux)
 
 ```bash
@@ -33,9 +44,11 @@ cargo install --path .          # installs `voxbridge` with the GUI (default fea
 
 # First-time setup
 voxbridge devices
-voxbridge init-config
+voxbridge init-config           # recommended hybrid profile (Groq + local Piper)
 # edit voxbridge.toml (device names + languages)
-voxbridge setup-local           # recommended free models + Ollama checks
+# start cloud gateway and Piper as described in docs/CLOUD.md
+# For offline mode instead: voxbridge init-config --profile local
+# For routing tests: voxbridge init-config --profile dummy
 voxbridge doctor
 voxbridge gui                   # control panel: Start/Stop + feature switches
 ```
@@ -103,13 +116,14 @@ cargo build --release
 cargo run -- devices
 
 # Generate example config
-cargo run -- init-config --path voxbridge.toml
+cargo run -- init-config --path voxbridge.toml # default hybrid; see docs/CLOUD.md
 
 # Edit voxbridge.toml, then open the control panel
+# Start your chosen profile's speech services first (docs/CLOUD.md or LOCAL_CPU.md).
 cargo run --release -- gui --config voxbridge.toml
 
 # Or headless CLI
-cargo run --release -- run --config voxbridge.toml
+cargo run --release -- run --mode outbound-only --config voxbridge.toml
 ```
 
 Environment logging: `RUST_LOG=info,voxbridge=debug`
@@ -187,7 +201,7 @@ Manual fallback: install from [vb-audio.com/Cable](https://vb-audio.com/Cable/),
 
 ```
 voxbridge devices
-voxbridge init-config [--path voxbridge.toml]
+voxbridge init-config [--path voxbridge.toml] [--profile hybrid|local|dummy]
 voxbridge doctor [--config voxbridge.toml]
 voxbridge setup-local [--config voxbridge.toml]
 voxbridge setup-audio [--config voxbridge.toml] [--override-mic]
@@ -246,3 +260,5 @@ Licensed under either of:
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+Experimental live Soniox streaming profile and A/B test: [docs/STREAMING.md](docs/STREAMING.md).

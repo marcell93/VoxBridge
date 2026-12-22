@@ -1,0 +1,101 @@
+topic	es	en
+greetings	Buen día, ¿cómo andás?	Good morning, how are you doing?
+greetings	Gracias por avisarme.	Thanks for letting me know.
+greetings	Dale, nos vemos después.	All right, see you later.
+greetings	Perdón, no te escuché bien.	Sorry, I didn't hear you clearly.
+greetings	¿Todo bien por allá?	Is everything okay over there?
+short	Sí, claro.	Yes, of course.
+short	No, todavía no.	No, not yet.
+short	Un segundo.	One second.
+short	Ta, perfecto.	Okay, perfect.
+short	¿Me escuchás?	Can you hear me?
+meetings	¿Podemos empezar la reunión?	Can we start the meeting?
+meetings	Compartí la pantalla, por favor.	Please share your screen.
+meetings	Tengo otra llamada en cinco minutos.	I have another call in five minutes.
+meetings	Volvemos al tema después del almuerzo.	We'll come back to this after lunch.
+meetings	¿Quién toma nota de los acuerdos?	Who's taking notes on the agreements?
+negation	No mandes ese archivo al cliente.	Don't send that file to the customer.
+negation	Nunca usamos esa contraseña.	We never use that password.
+negation	No tengo acceso ni permisos.	I have neither access nor permissions.
+negation	El servicio funciona sin internet.	The service works without internet.
+negation	Tampoco está disponible el viernes.	Friday isn't available either.
+numbers	Son quince cajas, no cincuenta.	It's fifteen boxes, not fifty.
+numbers	La factura es de ciento veinte dólares.	The invoice is for one hundred twenty dollars.
+numbers	Necesito tres copias de cada documento.	I need three copies of each document.
+numbers	Llegaron cuarenta y dos pedidos.	Forty-two orders arrived.
+numbers	El código termina en siete ocho nueve.	The code ends in seven eight nine.
+schedule	Nos vemos el jueves de mañana.	See you on Thursday morning.
+schedule	La entrega es el martes, no el miércoles.	The delivery is on Tuesday, not Wednesday.
+schedule	¿Te queda bien mañana de tarde?	Does tomorrow afternoon work for you?
+schedule	El plazo vence a las seis.	The deadline is at six.
+schedule	Cambiemos la reunión para la semana que viene.	Let's move the meeting to next week.
+software	El servidor está funcionando de nuevo.	The server is working again.
+software	Revisá el código antes de aprobarlo.	Review the code before approving it.
+software	Subí el cambio a una rama nueva.	Push the change to a new branch.
+software	La base de datos necesita un respaldo.	The database needs a backup.
+software	El endpoint devuelve un error.	The endpoint returns an error.
+software	Hay un problema con la API.	There's a problem with the API.
+software	¿Probaste el último commit?	Did you test the latest commit?
+software	No hagas el deploy todavía.	Don't deploy yet.
+software	Voy a abrir un pull request.	I'm going to open a pull request.
+software	Decime si los logs muestran algo raro.	Tell me if the logs show anything unusual.
+finance	El pago todavía está pendiente.	The payment is still pending.
+finance	Confirmá el importe antes de transferir.	Confirm the amount before making the transfer.
+finance	No incluye impuestos ni envío.	It doesn't include taxes or shipping.
+finance	El presupuesto se venció ayer.	The quote expired yesterday.
+finance	Este mes gastamos menos que el anterior.	This month we spent less than last month.
+regional	Bo, ¿me pasás el dato?	Hey, can you send me that information?
+regional	Está bárbaro, seguimos así.	That's great, let's keep going this way.
+regional	Preciso que me confirmes la hora.	I need you to confirm the time.
+regional	El gurí llegó temprano al taller.	The kid got to the workshop early.
+regional	¿Querés tomar unos mates mientras esperamos?	Do you want to have some mate while we wait?
+travel	¿Dónde queda la parada del ómnibus?	Where's the bus stop?
+travel	El vuelo sale de Montevideo mañana.	The flight leaves Montevideo tomorrow.
+travel	No encuentro mi equipaje.	I can't find my luggage.
+travel	¿Me indicás cómo llegar al hotel?	Can you tell me how to get to the hotel?
+travel	Necesitamos un taxi para cuatro personas.	We need a taxi for four people.
+support	La aplicación se cierra cuando inicio sesión.	The app closes when I sign in.
+support	Reinicié el equipo y sigue igual.	I restarted the computer and nothing changed.
+support	¿Podés repetir el mensaje de error?	Can you repeat the error message?
+support	El sonido llega con un poco de retraso.	The sound is coming through with a slight delay.
+support	Ya encontré la opción en configuración.	I already found the option in settings.
+questions	¿A qué hora termina la capacitación?	What time does the training end?
+questions	¿Quién se encarga de llamar al proveedor?	Who's responsible for calling the supplier?
+questions	¿Por qué cambió el precio?	Why did the price change?
+questions	¿Qué querías decir con eso?	What did you mean by that?
+questions	¿Cuánto tiempo necesitamos para probarlo?	How much time do we need to test it?
+corrections	Perdón, dije lunes, quería decir martes.	Sorry, I said Monday, I meant Tuesday.
+corrections	No es azul, es verde.	It's not blue, it's green.
+corrections	En realidad me refería al otro archivo.	Actually, I meant the other file.
+corrections	Esperá, cambié de opinión.	Hang on, I changed my mind.
+corrections	Quince, corrijo, dieciséis unidades.	Fifteen, correction, sixteen units.
+workshop	El auto hace ruido cuando frena.	The car makes a noise when it brakes.
+workshop	Revisamos la batería y el alternador.	We checked the battery and the alternator.
+workshop	El repuesto llega dentro de dos días.	The spare part arrives in two days.
+workshop	No empieces la reparación sin autorización.	Don't start the repair without authorization.
+workshop	El cliente confirmó el presupuesto.	The customer approved the quote.
+everyday	¿Tenés ganas de salir a caminar?	Do you feel like going for a walk?
+everyday	Dejé las llaves arriba de la mesa.	I left the keys on the table.
+everyday	Está lloviendo bastante afuera.	It's raining quite a bit outside.
+everyday	Compramos pan y leche de camino a casa.	We bought bread and milk on the way home.
+everyday	Mi hermana viene a cenar esta noche.	My sister is coming over for dinner tonight.
+names	Valentina habló con Martín esta mañana.	Valentina spoke with Martin this morning.
+names	El pedido sale para Punta del Este.	The order is going to Punta del Este.
+names	Escribile a Ana Rodríguez, por favor.	Please write to Ana Rodriguez.
+names	James confirmó la cita con Sarah.	James confirmed the appointment with Sarah.
+names	La oficina de Buenos Aires está cerrada.	The Buenos Aires office is closed.
+long	El informe está listo. Falta revisar los números y enviarlo antes del cierre del día.	The report is ready. We still need to check the numbers and send it before the end of the day.
+long	Probamos una versión nueva. Funciona mejor con auriculares, pero todavía hay errores cuando hablan dos personas.	We tested a new version. It works better with headphones, but there are still errors when two people speak.
+long	El proveedor no tiene stock. Mientras esperamos, vamos a consultar otras opciones para evitar retrasos.	The supplier is out of stock. While we wait, we'll look at other options to avoid delays.
+long	Si terminamos a tiempo, hacemos una demostración mañana. De lo contrario, avisamos al equipo hoy mismo.	If we finish on time, we'll do a demonstration tomorrow. Otherwise, we'll notify the team today.
+long	Primero revisemos la propuesta económica. Después discutimos el alcance y decidimos quién prepara el contrato.	First, let's review the financial proposal. Then we'll discuss the scope and decide who drafts the contract.
+interrupt	Pará, dejame terminar la idea.	Wait, let me finish my thought.
+interrupt	Sí, te entiendo, pero hay un detalle.	Yes, I understand you, but there's one detail.
+interrupt	Un momento, tengo que atender el teléfono.	One moment, I need to answer the phone.
+interrupt	Seguí, no quería interrumpirte.	Go on, I didn't mean to interrupt you.
+interrupt	Bueno, entonces, vamos por partes.	Well, then, let's take it one step at a time.
+conditions	Si no llega hoy, lo pedimos mañana.	If it doesn't arrive today, we'll order it tomorrow.
+conditions	Aunque esté listo, falta la aprobación.	Even if it's ready, approval is still pending.
+conditions	Podemos hacerlo siempre que haya tiempo.	We can do it as long as there's time.
+conditions	Antes de aceptar, leé las condiciones.	Read the terms before accepting.
+conditions	Si querés, hacemos otra prueba.	If you like, we can run another test.

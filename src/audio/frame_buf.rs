@@ -1,16 +1,24 @@
 //! Streaming frame assembly for VAD / pipeline stages.
 
 /// Accumulates mono samples and yields fixed-size frames without dropping remainders.
-#[derive(Debug, Default, Clone)]
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone)]
 pub struct FrameBuffer {
     buf: Vec<f32>,
     frame_len: usize,
 }
 
+impl Default for FrameBuffer {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
 impl FrameBuffer {
     pub fn new(frame_len: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(frame_len.max(1) * 2),
+            buf: Vec::with_capacity(frame_len.max(1)),
             frame_len: frame_len.max(1),
         }
     }
@@ -25,12 +33,21 @@ impl FrameBuffer {
 
     /// Push samples and return all complete frames produced.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
-        self.buf.extend_from_slice(samples);
-        let mut frames = Vec::new();
-        while self.buf.len() >= self.frame_len {
-            let frame: Vec<f32> = self.buf.drain(..self.frame_len).collect();
-            frames.push(frame);
+        let mut frames = Vec::with_capacity((self.pending() + samples.len()) / self.frame_len);
+        let mut rest = samples;
+        // Only copy the unfinished frame into the carry buffer. Draining the
+        // front of an entire backlog for each frame moves the tail repeatedly.
+        if !self.buf.is_empty() {
+            let n = (self.frame_len - self.pending()).min(rest.len());
+            self.buf.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            if self.buf.len() == self.frame_len {
+                frames.push(std::mem::take(&mut self.buf));
+            }
         }
+        let chunks = rest.chunks_exact(self.frame_len);
+        self.buf.extend_from_slice(chunks.remainder());
+        frames.extend(chunks.map(<[f32]>::to_vec));
         frames
     }
 
@@ -42,28 +59,27 @@ impl FrameBuffer {
 /// Ring-like preroll that keeps the last N samples before speech onset.
 #[derive(Debug, Clone)]
 pub struct PrerollBuffer {
-    buf: Vec<f32>,
+    buf: VecDeque<f32>,
     capacity: usize,
 }
 
 impl PrerollBuffer {
     pub fn new(capacity_samples: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(capacity_samples.max(1)),
+            buf: VecDeque::with_capacity(capacity_samples.max(1)),
             capacity: capacity_samples.max(1),
         }
     }
 
     pub fn push(&mut self, samples: &[f32]) {
-        self.buf.extend_from_slice(samples);
-        if self.buf.len() > self.capacity {
-            let overflow = self.buf.len() - self.capacity;
-            self.buf.drain(..overflow);
-        }
+        let tail = &samples[samples.len().saturating_sub(self.capacity)..];
+        let overflow = (self.buf.len() + tail.len()).saturating_sub(self.capacity);
+        self.buf.drain(..overflow);
+        self.buf.extend(tail.iter().copied());
     }
 
     pub fn take(&mut self) -> Vec<f32> {
-        std::mem::take(&mut self.buf)
+        self.buf.drain(..).collect()
     }
 
     pub fn clear(&mut self) {
@@ -96,10 +112,28 @@ mod tests {
     }
 
     #[test]
+    fn arbitrary_input_splits_reassemble_the_same_audio() {
+        let pcm: Vec<_> = (0..128_003).map(|n| n as f32).collect();
+        for size in [19, 319, 320, 1600, 4097, pcm.len()] {
+            let mut fb = FrameBuffer::new(320);
+            let frames: Vec<_> = pcm.chunks(size).flat_map(|part| fb.push(part)).collect();
+            assert_eq!(frames.len(), 400);
+            assert_eq!(frames.concat(), pcm[..128_000]);
+            assert_eq!(fb.pending(), 3);
+            assert!(fb.buf.capacity() <= 320);
+        }
+        assert_eq!(FrameBuffer::default().push(&[0.2]), vec![vec![0.2]]);
+    }
+
+    #[test]
     fn preroll_keeps_tail_only() {
         let mut p = PrerollBuffer::new(4);
         p.push(&[1.0, 2.0, 3.0]);
         p.push(&[4.0, 5.0, 6.0]);
+        assert_eq!(p.take(), vec![3.0, 4.0, 5.0, 6.0]);
+        assert!(p.is_empty());
+        p.push(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        p.push(&[6.0]);
         assert_eq!(p.take(), vec![3.0, 4.0, 5.0, 6.0]);
     }
 }

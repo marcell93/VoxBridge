@@ -177,24 +177,23 @@ impl PipelineOrchestrator {
         chunk: CapturedChunk,
         events: &broadcast::Sender<PipelineEvent>,
     ) -> Result<Option<Vec<f32>>> {
-        let mut finished_pcm = None;
+        let mut finished_pcm: Option<Vec<f32>> = None;
 
-        // Master off (or no consumer features): drain frames into preroll only.
-        if !self.controls.processing_enabled() {
-            for frame in self.frames.push(&chunk.samples) {
-                self.preroll.push(&frame);
-            }
+        // Muted or echo-gated samples must never leak into the next turn
+        // through either the partial frame or the preroll.
+        if !self.controls.processing_enabled() || self.capture_blocked() {
+            self.frames.clear();
+            self.preroll.clear();
+            self.utterance.clear();
+            self.current_utt_id = None;
+            self.vad.reset();
             if self.was_active {
-                self.utterance.clear();
-                self.vad.reset();
-                self.was_active = false;
-                self.utterance_started = None;
                 self.set_speaking(false);
             }
+            self.was_active = false;
+            self.utterance_started = None;
             return Ok(None);
         }
-
-        let blocked = self.capture_blocked();
 
         // Live mic → virtual cable (used while TTS is dummy / mic_passthrough).
         // This is what makes Slack hear *your voice* through CABLE during routing tests.
@@ -202,7 +201,6 @@ impl PipelineOrchestrator {
         if self.mic_passthrough
             && self.direction == PipelineDirection::Outbound
             && self.controls.audio_translation()
-            && !blocked
             && !chunk.samples.is_empty()
         {
             let mut samples = chunk.samples.clone();
@@ -217,21 +215,6 @@ impl PipelineOrchestrator {
         }
 
         for frame in self.frames.push(&chunk.samples) {
-            if blocked {
-                // Swallow speech while the opposite side's TTS is playing.
-                if self.was_active && !self.utterance.is_empty() {
-                    // Soft-cancel the open utterance to avoid partial echo text.
-                    self.utterance.clear();
-                    self.vad.reset();
-                    self.was_active = false;
-                    self.utterance_started = None;
-                    self.set_speaking(false);
-                } else {
-                    self.preroll.push(&frame);
-                }
-                continue;
-            }
-
             let decision = self.vad.process_frame(&frame);
             match decision {
                 VadDecision::Speech => {
@@ -265,7 +248,7 @@ impl PipelineOrchestrator {
 
                     if self.utterance.len() >= self.max_utterance_samples {
                         if let Some(pcm) = self.flush_utterance(events).await? {
-                            finished_pcm = Some(pcm);
+                            append_audio(&mut finished_pcm, pcm);
                         }
                     } else if let Err(err) = self.maybe_emit_partial(events).await {
                         // A failed preview must not drop the remaining frames of this chunk.
@@ -311,7 +294,7 @@ impl PipelineOrchestrator {
                             elapsed_ms: spoke_ms,
                         });
                         if let Some(pcm) = self.flush_utterance(events).await? {
-                            finished_pcm = Some(pcm);
+                            append_audio(&mut finished_pcm, pcm);
                         }
                         self.was_active = false;
                         self.set_speaking(false);
@@ -374,7 +357,10 @@ impl PipelineOrchestrator {
         &mut self,
         events: &broadcast::Sender<PipelineEvent>,
     ) -> Result<Option<Vec<f32>>> {
-        let utt_id = self.current_utt_id.take().unwrap_or_else(trace_log::next_utt_id);
+        let utt_id = self
+            .current_utt_id
+            .take()
+            .unwrap_or_else(trace_log::next_utt_id);
         let dir = self.direction.as_str();
 
         if self.utterance.len() < self.min_utterance_samples {
@@ -385,7 +371,6 @@ impl PipelineOrchestrator {
             return Ok(None);
         }
 
-        let pcm = std::mem::take(&mut self.utterance);
         self.vad.reset();
         self.was_active = false;
         self.preroll.clear();
@@ -398,12 +383,17 @@ impl PipelineOrchestrator {
             .take()
             .map(|t| t.elapsed().as_millis())
             .unwrap_or(0);
-        let audio_ms = ((pcm.len() as f32 / 16.0).round() as u32).max(1);
+        let audio_ms = ((self.utterance.len() as f32 / 16.0).round() as u32).max(1);
 
         let total_start = Instant::now();
 
         let stt_start = Instant::now();
-        let transcript = match self.stt.transcribe(&pcm, &self.source_lang).await {
+        let result = self
+            .stt
+            .transcribe(&self.utterance, &self.source_lang)
+            .await;
+        self.utterance.clear(); // Keep the allocation for the next turn, even on error.
+        let transcript = match result {
             Ok(t) => t,
             Err(err) => {
                 let message = format!("STT failed: {err:#}");
@@ -548,9 +538,8 @@ impl PipelineOrchestrator {
             apply_gain_and_limit(&mut audio.samples, self.output_gain, self.soft_limiter);
             let pcm_len = audio.samples.len();
 
-            let tts_duration = Duration::from_secs_f64(
-                pcm_len as f64 / f64::from(PIPELINE_SAMPLE_RATE),
-            );
+            let tts_duration =
+                Duration::from_secs_f64(pcm_len as f64 / f64::from(PIPELINE_SAMPLE_RATE));
             match self.direction {
                 PipelineDirection::Outbound => self.echo_gate.notify_outbound_tts(tts_duration),
                 PipelineDirection::Inbound => self.echo_gate.notify_inbound_tts(tts_duration),
@@ -563,13 +552,13 @@ impl PipelineOrchestrator {
                 utt_id,
                 tts_ms,
                 translation = %translated,
-                "4/4 TTS sent to virtual mic (Slack)"
+                "4/4 TTS audio ready for playback"
             );
-            eprintln!(">>> [4] ENVIADO a Slack ({tts_ms} ms): {translated}");
+            eprintln!(">>> [4] AUDIO LISTO ({tts_ms} ms): {translated}");
             let _ = events.send(PipelineEvent::Stage {
                 direction: self.direction,
-                stage: "4 ENVIADO (inglés)".into(),
-                detail: format!("\"{translated}\" → cable ({tts_ms} ms)"),
+                stage: "4 AUDIO LISTO".into(),
+                detail: format!("\"{translated}\" ({tts_ms} ms)"),
                 elapsed_ms: tts_ms,
             });
         }
@@ -610,6 +599,14 @@ impl PipelineOrchestrator {
         });
 
         Ok(out_pcm)
+    }
+}
+
+// A single capture backlog may contain several complete turns.
+fn append_audio(output: &mut Option<Vec<f32>>, next: Vec<f32>) {
+    match output {
+        Some(samples) => samples.extend(next),
+        None => *output = Some(next),
     }
 }
 
@@ -707,6 +704,9 @@ pub fn spawn_pipeline_worker(
     echo_gate: EchoGate,
     controls: FeatureControls,
 ) -> tokio::task::JoinHandle<()> {
+    if config.providers.stt == "soniox" {
+        return super::streaming::spawn_streaming_worker(direction, config, chunk_rx, None, pcm_tx, events, echo_gate, controls);
+    }
     tokio::spawn(async move {
         let mut orch = match PipelineOrchestrator::new(direction, &config, echo_gate, controls) {
             Ok(o) => o,
@@ -752,6 +752,9 @@ pub fn spawn_inbound_pipeline_worker(
     echo_gate: EchoGate,
     controls: FeatureControls,
 ) -> tokio::task::JoinHandle<()> {
+    if config.providers.stt == "soniox" {
+        return super::streaming::spawn_streaming_worker(PipelineDirection::Inbound, config, chunk_rx, Some(original_tx), tts_tx, events, echo_gate, controls);
+    }
     tokio::spawn(async move {
         let mut orch = match PipelineOrchestrator::new(
             PipelineDirection::Inbound,
@@ -885,6 +888,113 @@ mod tests {
         assert_eq!(transcripts.len(), 2);
         assert!(transcripts[0].contains("400ms"));
         assert!(transcripts[1].contains("800ms"));
+    }
+
+    #[tokio::test]
+    async fn local_cpu_finishes_once_after_the_configured_pause() {
+        use crate::audio::bridge::CAPTURE_CHUNK_MS;
+        let mut config = Config::parse_toml(include_str!("../../configs/local-cpu.toml")).unwrap();
+        config.providers = Config::default().providers;
+        let controls = FeatureControls::from_defaults();
+        controls.set_master(true);
+        controls.set_audio_translation(true);
+        let mut orch = PipelineOrchestrator::new(
+            PipelineDirection::Outbound,
+            &config,
+            EchoGate::disabled(),
+            controls,
+        )
+        .unwrap();
+        let (tx, mut rx) = broadcast::channel(64);
+        let mut ready = Vec::new();
+        // Two seconds of speech followed by 500 ms of silence, no wall-clock sleeps.
+        for ms in (0..2500).step_by(CAPTURE_CHUNK_MS) {
+            let chunk = CapturedChunk {
+                samples: vec![if ms < 2000 { 0.2 } else { 0.0 }; CAPTURE_CHUNK_MS * 16],
+                sample_rate: PIPELINE_SAMPLE_RATE,
+                sequence: (ms / CAPTURE_CHUNK_MS) as u64,
+            };
+            if orch.push_chunk(chunk, &tx).await.unwrap().is_some() {
+                ready.push(ms + CAPTURE_CHUNK_MS - 2000);
+            }
+        }
+        // One 20 ms decision frame after the 300 ms hangover.
+        assert_eq!(ready, [320]);
+        let mut finals = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                PipelineEvent::PartialTranscript { .. } => panic!("unexpected extra STT"),
+                PipelineEvent::Latency { .. } => finals += 1,
+                PipelineEvent::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        assert_eq!(finals, 1);
+    }
+
+    #[tokio::test]
+    async fn muted_audio_never_reaches_the_next_turn() {
+        let config = Config::default();
+        let controls = FeatureControls::from_defaults();
+        controls.set_master(true);
+        let mut orch = PipelineOrchestrator::new(
+            PipelineDirection::Outbound,
+            &config,
+            EchoGate::disabled(),
+            controls.clone(),
+        )
+        .unwrap();
+        let (tx, _rx) = broadcast::channel(8);
+        for (sequence, active) in [(1, true), (2, false)] {
+            controls.set_master(active);
+            let chunk = CapturedChunk {
+                samples: vec![0.2; 1601],
+                sample_rate: PIPELINE_SAMPLE_RATE,
+                sequence,
+            };
+            orch.push_chunk(chunk, &tx).await.unwrap();
+        }
+        assert_eq!(orch.frames.pending(), 0);
+        assert!(orch.utterance.is_empty() && orch.preroll.is_empty());
+        assert!(!orch.was_active);
+    }
+
+    #[tokio::test]
+    async fn backlogged_turns_keep_all_synthesized_audio_in_order() {
+        let mut config = Config::default();
+        config.vad.hangover_ms = 100;
+        config.pipeline.min_utterance_ms = 100;
+        config.pipeline.partial_transcripts = false;
+        let mut turns = vec![0.2; 6400];
+        turns.extend(vec![0.0; 6400]);
+        let (tx, _rx) = broadcast::channel(64);
+        let mut results = Vec::new();
+        for chunk_size in [320, turns.len() * 2] {
+            let controls = FeatureControls::from_defaults();
+            controls.set_master(true);
+            let mut orch = PipelineOrchestrator::new(
+                PipelineDirection::Outbound,
+                &config,
+                EchoGate::disabled(),
+                controls,
+            )
+            .unwrap();
+            let mut output = vec![];
+            for (i, samples) in turns.repeat(2).chunks(chunk_size).enumerate() {
+                let chunk = CapturedChunk {
+                    samples: samples.to_vec(),
+                    sample_rate: PIPELINE_SAMPLE_RATE,
+                    sequence: i as u64,
+                };
+                if let Some(pcm) = orch.push_chunk(chunk, &tx).await.unwrap() {
+                    output.extend(pcm);
+                }
+            }
+            assert!(!output.is_empty());
+            results.push(output);
+        }
+        assert_eq!(results[0].len(), results[1].len());
+        assert!(results[0] == results[1]);
     }
 
     #[tokio::test]

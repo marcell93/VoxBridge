@@ -1,0 +1,113 @@
+name: Explicit quiet microphone recovery retest
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      corpus_run_id:
+        description: "Prior approved scale benchmark run (corpus and result artifacts)"
+        required: true
+        default: "50926139717"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: voxbridge-quiet-retest
+  cancel-in-progress: false
+
+env:
+  BENCH_DIR: ${{ github.workspace }}/bench-local/streaming-quiet-retest
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  HF_HUB_DISABLE_XET: "1"
+  CORPUS_RUN: ${{ inputs.corpus_run_id || '50926139717' }}
+
+jobs:
+  retest:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'run-quiet-retest' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.base.ref == 'main' &&
+       github.event.sender.login == github.repository_owner) ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.actor == github.repository_owner)
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: streaming-scale-corpus
+          path: ${{ env.BENCH_DIR }}
+          run-id: ${{ env.CORPUS_RUN }}
+          github-token: ${{ github.token }}
+      - name: Install warmed bilingual Piper dependencies (without API secrets)
+        run: |
+          pip install "huggingface-hub==0.36.2" "piper-tts==1.9.2" "websockets==16.0" numpy fastapi uvicorn python-multipart httpx
+          python scripts/ci_streaming_scale.py models --folder "$BENCH_DIR"
+      - name: Paid targeted retest on identical 80 samples
+        env:
+          SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: python scripts/ci_streaming_scale.py retest --folder "$BENCH_DIR" --shard "${{ matrix.shard }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quiet-results-${{ matrix.shard }}
+          path: ${{ env.BENCH_DIR }}/quiet-shard-*.json
+          if-no-files-found: warn
+
+  aggregate:
+    if: always() && needs.retest.result != 'skipped'
+    needs: retest
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: streaming-scale-corpus
+          path: ${{ env.BENCH_DIR }}/corpus
+          run-id: ${{ env.CORPUS_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: streaming-scale-results-*
+          path: ${{ env.BENCH_DIR }}/baseline
+          run-id: ${{ env.CORPUS_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: quiet-results-*
+          path: ${{ env.BENCH_DIR }}/results
+      - name: Score identical old and quiet-input runs
+        run: |
+          pip install httpx "websockets==16.0"
+          python scripts/ci_streaming_scale.py retest-aggregate --folder "$BENCH_DIR/results" --baseline "$BENCH_DIR/baseline" --corpus "$BENCH_DIR/corpus"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quiet-summary
+          path: |
+            ${{ env.BENCH_DIR }}/results/quiet-summary.json
+            ${{ env.BENCH_DIR }}/results/quiet-summary.md
