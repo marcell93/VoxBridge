@@ -146,3 +146,33 @@ shorter silence or skipping ASR improves accuracy without an exact paired test.
 **Decision for now:** Soniox guarded + Piper remains the leading *experimental*
 conversation path, Groq hybrid remains stable default. AssemblyAI remains an
 unranked candidate until a complete, properly paced comparison succeeds.
+
+### Completed 80-clip screen
+
+All four shards of the original run finished with 240 result rows (including
+rate-limit failures and circuit-open rows). Soniox completed 80/80, WER 8.96%
+(number-normalized 7.80%), first WAV p50/p95 100/1192 ms, 34 clips with initial
+audio before clip end, and three Groq recoveries. The human subset was 40/40,
+WER 6.06%; synthetic 40/40, WER 18.60%. Ideal serialized playback completion
+relative to clip end was p50/p95 3270/9790 ms; this includes speaking the
+remaining translation, not just waiting for inference.
+
+AssemblyAI Agent completed 22/80 (47 unattempted after circuit break; 11 actual
+errors). Regular completed 21/80 (49 unattempted; 10 actual errors). The
+provider's session-opening rate limit invalidates corpus-wide ASR comparisons.
+On clips successfully completed by **both** routes, measured as identical
+paired audio:
+
+| Matched route | N | WER | First WAV p50/p95 ms | First WAV within 700ms |
+|---|---:|---:|---:|---:|
+| Soniox (Agent-matched subset) | 22 | 8.70% | 109 / 578 | 22/22 |
+| AssemblyAI Agent + Groq | 22 | 5.80% | 521 / 1665 | 14/22 |
+| Soniox (regular-matched subset) | 21 | 9.34% | 109 / 578 | 21/21 |
+| AssemblyAI Realtime + Groq | 21 | 8.95% | 820 / 1979 | 7/21 |
+
+Successful AssemblyAI sample selection is biased by the rate-limit failure
+pattern, so these are exploratory paired comparisons, not a final leaderboard.
+Agent shows a useful recognition-quality signal but its median was about 4.8x
+the Soniox matched latency; regular shows little recognition benefit here.
+Preserve Soniox on the fast path, investigate Agent for quality-sensitive/noisy
+speech with persistent connections, and keep the stable default unchanged.
