@@ -19,6 +19,8 @@ from functools import partial
 
 from websockets.asyncio.client import connect
 
+from load_env import load_repo_env
+
 HOST = "127.0.0.1"
 PORT = 8085
 URL = "wss://stt-rt.soniox.com/transcribe-websocket"
@@ -292,6 +294,7 @@ def main():
                         help="Opt-in low-volume detection and bounded per-turn microphone gain")
     parser.add_argument("--hangover-ms", type=int, default=600,
                         help="Local speech-turn silence in milliseconds (300–1200)")
+    load_repo_env()
     args = parser.parse_args()
     if not args.allow_cloud:
         parser.error("Explicit --allow-cloud is required")

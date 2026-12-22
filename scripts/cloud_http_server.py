@@ -16,6 +16,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from load_env import load_repo_env
+
 GROQ = "https://api.groq.com/openai/v1"
 DEEPGRAM = "https://api.deepgram.com/v1/listen"
 STT_MODELS = {"groq": "whisper-large-v3-turbo", "groq-large": "whisper-large-v3",
@@ -194,6 +196,7 @@ def create_app(stt: str, mt: str, *, allow_cloud: bool = False, transport=None):
 
 
 def main():
+    load_repo_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stt", choices=STT_MODELS, default="groq")
     parser.add_argument("--mt", choices=["groq", "disabled"], default="groq")
