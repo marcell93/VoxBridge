@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: voxbridge-streaming-provider-benchmark
+  group: voxbridge-assembly-diagnostic
   cancel-in-progress: false
 
 env:
