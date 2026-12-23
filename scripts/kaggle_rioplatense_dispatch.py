@@ -72,7 +72,11 @@ def absent_from_inventory(ref, cli):
             safe_diagnostic(result)
             return False
         output = result.stdout.strip()
-        if re.fullmatch(r"(?i)no (?:kernels|notebooks|results) found\.?", output):
+        if (re.fullmatch(r"(?i)no (?:kernels|notebooks|results) (?:were )?found\.?", output) or
+                (len(output.splitlines()) == 1 and re.search(r"(?i)\bnot found\b", output)
+                 and not re.search(r"(?i)auth|permission|forbidden|error|https?://|[/\\]", output))):
+            # The current CLI uses "Kernels not found" for an empty,
+            # successful owned inventory, not an HTTP error.
             return True
         rows = list(csv.reader(io.StringIO(output)))
         if not rows or not rows[0] or rows[0][0].strip().lower() != "ref":

@@ -108,6 +108,7 @@ class SchedulingTests(unittest.TestCase):
                 raise AssertionError(a)
             return cli
         self.assertEqual(status("owner/k",fake("No kernels found")),"missing")
+        self.assertEqual(status("owner/k",fake("Kernels not found")),"missing")
         self.assertEqual(status("owner/k",fake("ref,title\nowner/another,Another")),"missing")
         with self.assertRaises(RuntimeError):
             status("owner/k",fake("ref,title\nowner/k,Existing"))
