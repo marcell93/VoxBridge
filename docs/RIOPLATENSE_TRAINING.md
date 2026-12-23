@@ -16,14 +16,17 @@ TTS and two-way end-to-end audio remain separate gates.
    - Download the [CC0 Rioplatense Common Voice v26 archive](https://mozilladatacollective.com/datasets/cmr468dhn00lvmm07a22jwgh5)
      after reviewing its conditions (9,903 train, 266 dev, 224 test before
      filtering; ~16 h overall). Save as `rioplatense.tar.gz`.
-   - Download the original **streaming-1000-corpus** ZIP from
+   - If Drive already contains `streaming-1000-corpus.zip.part01`, `.part02` and
+     `.parts.json`, Colab reconstructs the exact original ZIP in temporary storage
+     and checks each part and the full archive SHA-256. No GitHub token needed.
+     Otherwise download the original **streaming-1000-corpus** ZIP from
      [Actions run 50930235003](https://github.com/marcell93/VoxBridge/actions/runs/50930235003)
      signed into GitHub and save as `streaming-1000-corpus.zip`. If expired,
      stop and recover the original verified corpus; don't silently regenerate it.
    - Alternatively grant the notebook access to Colab Secrets `MDC_API_KEY`
      (after agreeing to dataset conditions) and `GH_TOKEN` (only Actions read
      for this repo); it downloads both files automatically. No key needed
-     if the two original archives are present. No keys in code, output or GitHub.
+     if the original archives (or verified benchmark parts) are present. No keys in code, output or GitHub.
 3. Run in order. Default `STAGES="1h"`, Small ES, rank 8 LoRA both
    encoder and decoder, batch 4. If CUDA OOM, reduce batch to 2 and choose a
    **new** experiment name if settings differ. The 5,000-step default is a safety cap;
@@ -99,7 +102,8 @@ Spanish-only target; ASR timing is not first synthesized WAV.
 ## Validation
 
 `tests/test_rioplatense_lab.py` checks speaker/text/PCM overlap, exact dev
-partition, deterministic nested budgets, baseline retention and notebook syntax.
+partition, deterministic nested budgets, baseline retention, split archive
+reconstruction and corruption rejection, and notebook syntax.
 `rioplatense-training-smoke.yml` is a separate CPU Actions run with four
 original synthetic TTS sentences and a real Tiny ES base: two training steps,
 full native INT8 export and a real replay. It is a wiring check, not a model
@@ -123,3 +127,10 @@ saved a ~484 KB adapter and successfully exported/quantized/loaded the
 native streaming model and replayed a held-out invented TTS sentence.
 This is solely an implementation smoke, NOT evidence of lowering WER
 on the real Rioplatense corpus. GPU and large-corpus training remain pending.
+
+### Reserved benchmark integrity
+
+The original 1,000-clip ZIP from artifact 17492364385 is 182,092,582 bytes;
+SHA-256: `2892425859b029ad76ff66be401b95f838692a124c8f2a233ecc7e9b8783b36d`.
+The notebook verifies that exact archive whether supplied intact or reconstructed
+from parts. Do not replace it with a newly generated corpus.

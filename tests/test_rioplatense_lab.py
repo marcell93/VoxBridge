@@ -7,11 +7,44 @@ import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from prepare_rioplatense import prepare_cv, write_wav, round_robin, prefix_budget
 from train_rioplatense import exact_dev_hours, stage_fingerprint, read_jsonl, training_budget
 from evaluate_rioplatense import select_dev, cv_clips
+from reassemble_rioplatense_benchmark import NAME, reassemble
+
+
+class ArchiveTests(unittest.TestCase):
+    def test_reassembly_and_corruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / NAME
+            with zipfile.ZipFile(original, "w") as archive:
+                archive.writestr("manifest.json", "[]")
+            data = original.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            parts = []
+            for i, chunk in enumerate((data[:30], data[30:]), 1):
+                name = f"{NAME}.part{i:02d}"
+                (root/name).write_bytes(chunk)
+                parts.append(dict(name=name, size=len(chunk), sha256=hashlib.sha256(chunk).hexdigest()))
+            spec = dict(name=NAME, size=len(data), sha256=digest, parts=parts)
+            manifest = root / (NAME+".parts.json")
+            manifest.write_text(json.dumps(spec))
+            out = root/"reconstructed"/NAME
+            self.assertEqual(reassemble(manifest, out, digest).read_bytes(), data)
+            out.unlink()
+            (root/parts[0]["name"]).write_bytes(b"x"*30)
+            with self.assertRaisesRegex(ValueError, "Checksum"):
+                reassemble(manifest, out, digest)
+            self.assertFalse(out.exists())
+            self.assertEqual(list(out.parent.iterdir()), [])
+            parts[0]["name"] = "../unsafe"
+            manifest.write_text(json.dumps(spec))
+            with self.assertRaisesRegex(ValueError, "Invalid part"):
+                reassemble(manifest, out, digest)
 
 
 class DataTests(unittest.TestCase):
