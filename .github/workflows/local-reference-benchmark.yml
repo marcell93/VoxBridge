@@ -1,0 +1,62 @@
+name: Optional paid reference against local ASR
+on:
+  pull_request:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: local-reference-benchmark
+  cancel-in-progress: false
+jobs:
+  references:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'run-local-reference-benchmark' &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BENCH_DIR: ${{ runner.temp }}/reference
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: streaming-1000-corpus
+          path: ${{ env.BENCH_DIR }}/corpus
+          run-id: 50930235003
+          github-token: ${{ github.token }}
+      - name: Install CPU ASR and reference clients (no secrets)
+        run: |
+          sudo apt-get update && sudo apt-get install -y libportaudio2
+          python -m pip install "moonshine-voice==0.1.6" numpy httpx "websockets==16.0"
+      - name: Measure unadapted Tiny and Small on the same 100 Spanish clips
+        run: |
+          for size in tiny small; do
+            python scripts/local_streaming_asr.py --model "moonshine-$size" --language es --corpus "$BENCH_DIR/corpus" --output "$BENCH_DIR/$size.json" --threads 2
+          done
+      - name: Optional paid reference (missing keys skipped individually)
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}
+          ASSEMBLYAI_API_KEY: ${{ secrets.ASSEMBLYAI_API_KEY }}
+        run: |
+          python scripts/reference_benchmark.py --allow-cloud --corpus "$BENCH_DIR/corpus" --output "$BENCH_DIR/comparison.json" --local-report "tiny-pretrained=$BENCH_DIR/tiny.json" --local-report "small-pretrained=$BENCH_DIR/small.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-reference-summary
+          path: ${{ env.BENCH_DIR }}/comparison.json
+          if-no-files-found: warn

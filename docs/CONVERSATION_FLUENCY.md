@@ -1,5 +1,7 @@
 # Conversation fluency: provider selection and next steps
 
+> **Historical research record.** Paid live profiles and legacy paid workflows have been retired. Commands and provider recommendations below describe the historical experiments, not current setup instructions. The current live runtime is local-only; use [LOCAL_CPU.md](LOCAL_CPU.md) and [LOCAL_REFERENCE.md](LOCAL_REFERENCE.md).
+
 ## Architecture audit (2026-12-22)
 
 The merged PR #2 established a reliable Groq Turbo batch default and a much

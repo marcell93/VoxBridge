@@ -48,6 +48,8 @@ impl HttpTranslator {
             || endpoint.ends_with("/api/generate");
         Ok(Self {
             client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(90))
                 .build()
                 .context("build translator HTTP client")?,

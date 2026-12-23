@@ -1,4 +1,4 @@
-"""Integration smoke: authorized synthetic source -> corpus -> real Tiny ES.
+"""Integration smoke: authorized synthetic source -> corpus -> real Tiny/Small ES.
 
 Uses only newly invented TTS phrases and a synthetic reserved corpus. Never
 reads the real hold-out VoxBridge corpus. This checks wiring, not ASR quality.
@@ -70,25 +70,26 @@ def generate(root):
     return data
 
 
-def main(root, upstream):
+def main(root, upstream, size="tiny"):
     from moonshine_voice import ModelArch, get_model_for_language
     root=root.resolve()
     data=generate(root)
     script = Path(__file__).with_name("train_rioplatense.py")
     out = root/"run"
     subprocess.run([sys.executable,str(script),"--data",str(data),"--output",str(out),
-                    "--work",str(root/"cache"),"--size","tiny","--stages","full","--batch","2",
+                    "--work",str(root/"cache"),"--size",size,"--stages","full","--batch","2",
                     "--max-steps","2","--eval-every","1","--device","cpu","--sites","both"],check=True)
     receipt=json.loads((out/"full/complete.json").read_text())
     assert receipt["summary"]["steps_run"] == 2
     assert receipt["train_clips"]==4 and receipt["dev_clips"]==1
     configure_cpu(2)
-    published, arch = get_model_for_language("es",ModelArch.TINY_STREAMING)
-    if arch != ModelArch.TINY_STREAMING:
+    requested = ModelArch.TINY_STREAMING if size == "tiny" else ModelArch.SMALL_STREAMING
+    published, arch = get_model_for_language("es",requested)
+    if arch != requested:
         raise ValueError("Wrong catalog architecture")
     model = export_runtime(out/"full/adapted",Path(published)/"tokenizer.bin",root/"runtime",upstream,root/"export-cache")
     for manifest,name in (("dev","smoke-replay"),("continual-dev","smoke-continual-replay")):
-        result=score_runtime(model,"tiny",list(cv_clips(data/"manifests"/(manifest+".jsonl"))),root/(name+".json"),2)
+        result=score_runtime(model,size,list(cv_clips(data/"manifests"/(manifest+".jsonl"))),root/(name+".json"),2)
         assert result["n"]==1 and result["errors"]==0
     print("Integration smoke passed: authorized media ingested, real model trained/exported and replayed; not a quality result.")
 
@@ -97,4 +98,4 @@ if __name__=="__main__":
     if len(sys.argv)==3 and sys.argv[2]=="--prepare-only":
         print(generate(Path(sys.argv[1])))
     else:
-        main(Path(sys.argv[1]),Path(sys.argv[2]).resolve())
+        main(Path(sys.argv[1]),Path(sys.argv[2]).resolve(),sys.argv[3] if len(sys.argv)>3 else "tiny")

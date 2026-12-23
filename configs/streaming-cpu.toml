@@ -1,3 +1,4 @@
+# HISTORICAL BENCHMARK FIXTURE ONLY — not a supported live profile.
 # Experimental streaming ES -> EN (Soniox STT/MT and local Piper). See docs/STREAMING.md.
 # Select the physical mic and the virtual playback device by exact name.
 trace_log = "voxbridge-trace.jsonl"

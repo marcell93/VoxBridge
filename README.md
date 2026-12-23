@@ -14,7 +14,7 @@ License: **MIT OR Apache-2.0**
   - Translated subtitles (JSONL / SRT)
 - Bidirectional pipelines (outbound + inbound) running concurrently on Tokio
 - Lock-free audio bridging (`cpal` ↔ `ringbuf`) — no HTTP, locks, or heavy allocs inside audio callbacks
-- Modular traits: VAD, STT, Translator, TTS (swap local engines or HTTP APIs)
+- Modular traits: VAD, STT, Translator, TTS (swap offline engines or loopback HTTP services)
 - Out-of-the-box **dummy** backends for routing / latency tests without models
 - Optional local Whisper behind `--features whisper-local`
 - Cross-platform: Linux (PipeWire/ALSA), macOS (CoreAudio + BlackHole), Windows (WASAPI + VB-Cable)
@@ -23,21 +23,17 @@ For Spanish-to-English calls on a CPU, see the [local CPU profile](docs/LOCAL_CP
 It uses the existing Whisper, OPUS-MT and Piper servers and emits final subtitles
 without repeatedly decoding the same audio.
 
-[Recommended hybrid mode](docs/CLOUD.md): Groq Turbo STT + Groq translation + local
-Piper, using your own API key (explicit cloud opt-in required to run the gateway).
-In the measured synthetic A/B test, this reduced median services latency by 45%
-and WER by 75% compared with the local CPU stack. New configs use the hybrid
-profile; existing configs are untouched. Use `init-config --profile local` for
-the free/offline stack, or `--profile dummy` for routing tests.
+**Local-first:** the live bridge defaults to the free/offline CPU profile.
+Paid services are not live presets or fallbacks. Groq, Soniox and AssemblyAI
+are optional [ASR reference benchmarks](docs/LOCAL_REFERENCE.md), only run on
+the pinned public corpus with explicit opt-in and available API keys.
 
-For the lowest conversational latency, use the [Soniox streaming profile](docs/STREAMING.md)
-(`init-config --profile streaming`) with `VOXBRIDGE_ALLOW_CLOUD=1` in `.env`.
-Guarded Groq recovery is the quality path while Soniox error rate is still
-being reduced. Estimated API spend for one hour of talk: [docs/COSTS.md](docs/COSTS.md).
-[Experimental local model lab](docs/LOCAL_MODEL_LAB.md): matched CPU-only streaming ASR benchmarks, small bilingual model training, distillation and pretrained adaptation. No paid keys required; not a replacement profile yet.
-
-An [AssemblyAI streaming POC](docs/ASSEMBLYAI_POC.md) (port 8086) reuses the same
-loopback protocol for A/B tests.
+[Local model research](docs/RIOPLATENSE_TRAINING.md): three independent
+Spanish ASR tracks (Moonshine Tiny, Moonshine Small and VoxBridge's own
+randomly initialized causal GRU/CTC). CPU dev comparisons include WER,
+streaming timing, compute and model footprint. The adapted models remain
+experimental until independent quality and real-call latency gates pass.
+The [local model lab](docs/LOCAL_MODEL_LAB.md) also covers translation training.
 
 [Measure latency and speech accuracy](docs/PERFORMANCE.md) on the same Spanish
 recordings across model changes, or run the hardware-free audio benchmark
@@ -53,10 +49,9 @@ cargo install --path .          # installs `voxbridge` with the GUI (default fea
 
 # First-time setup
 voxbridge devices
-voxbridge init-config           # recommended hybrid profile (Groq + local Piper)
+voxbridge init-config           # local CPU profile; no API key
 # edit voxbridge.toml (device names + languages)
-# start cloud gateway and Piper as described in docs/CLOUD.md
-# For offline mode instead: voxbridge init-config --profile local
+# start local STT, OPUS-MT and Piper as described in docs/LOCAL_CPU.md
 # For routing tests: voxbridge init-config --profile dummy
 voxbridge doctor
 voxbridge gui                   # control panel: Start/Stop + feature switches
@@ -125,10 +120,10 @@ cargo build --release
 cargo run -- devices
 
 # Generate example config
-cargo run -- init-config --path voxbridge.toml # default hybrid; see docs/CLOUD.md
+cargo run -- init-config --path voxbridge.toml # default local; see docs/LOCAL_CPU.md
 
 # Edit voxbridge.toml, then open the control panel
-# Start your chosen profile's speech services first (docs/CLOUD.md or LOCAL_CPU.md).
+# Start the local speech services first (docs/LOCAL_CPU.md).
 cargo run --release -- gui --config voxbridge.toml
 
 # Or headless CLI
@@ -210,7 +205,7 @@ Manual fallback: install from [vb-audio.com/Cable](https://vb-audio.com/Cable/),
 
 ```
 voxbridge devices
-voxbridge init-config [--path voxbridge.toml] [--profile hybrid|local|dummy]
+voxbridge init-config [--path voxbridge.toml] [--profile local|dummy]
 voxbridge doctor [--config voxbridge.toml]
 voxbridge setup-local [--config voxbridge.toml]
 voxbridge setup-audio [--config voxbridge.toml] [--override-mic]
@@ -270,6 +265,6 @@ Licensed under either of:
 
 at your option.
 
-Experimental live Soniox streaming profile and A/B test: [docs/STREAMING.md](docs/STREAMING.md).
-Cloud API cost estimates: [docs/COSTS.md](docs/COSTS.md).
+Historical Soniox experiments: [docs/STREAMING.md](docs/STREAMING.md). Optional reference: [docs/LOCAL_REFERENCE.md](docs/LOCAL_REFERENCE.md).
+Historical paid API cost estimates: [docs/COSTS.md](docs/COSTS.md).
 

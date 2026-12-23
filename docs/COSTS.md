@@ -1,5 +1,7 @@
 # Estimated cloud API cost
 
+> **Historical research record.** Paid live profiles and legacy paid workflows have been retired. Commands and provider recommendations below describe the historical experiments, not current setup instructions. The current live runtime is local-only; use [LOCAL_CPU.md](LOCAL_CPU.md) and [LOCAL_REFERENCE.md](LOCAL_REFERENCE.md).
+
 These figures are **estimates from published list prices and the project's
 own measurements**, not invoices. Failed requests, free-tier credits, taxes,
 contract discounts and later price changes are excluded. Confirm the live

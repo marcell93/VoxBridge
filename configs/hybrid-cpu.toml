@@ -1,3 +1,4 @@
+# HISTORICAL BENCHMARK FIXTURE ONLY — not a supported live profile.
 # Recommended (opt-in at gateway) hybrid ES -> EN (cloud STT/MT, local Piper). See docs/CLOUD.md.
 # Select the physical mic and the virtual playback device by exact name.
 trace_log = "voxbridge-trace.jsonl"

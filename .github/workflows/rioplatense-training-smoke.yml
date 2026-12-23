@@ -23,6 +23,10 @@ jobs:
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [tiny, small, scratch]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -42,25 +46,36 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y libportaudio2 libsndfile1 espeak-ng ffmpeg
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install "moonshine-voice[finetune]==0.1.6" "transformers==5.15.0" "onnx-shrink-ray==0.0.11" "onnxruntime>=1.23,<2" httpx nbformat
+          python -m pip install "moonshine-voice[finetune]==0.1.6" "transformers==5.15.0" "onnx-shrink-ray==0.0.11" "onnxruntime>=1.23,<2" httpx nbformat fastapi python-multipart
       - name: Data leakage and notebook syntax/schema tests
         run: |
           python -m unittest discover -s tests -p 'test_rioplatense*.py' -v
           python -c "import nbformat; nbformat.validate(nbformat.read('notebooks/voxbridge_rioplatense_training.ipynb',as_version=4))"
       - name: Pin upstream export scripts
+        if: matrix.size != 'scratch'
         run: |
           git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
           git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
-      - name: Real two-step Tiny ES training, native INT8 export and streamed replay
-        run: python scripts/smoke_rioplatense_training.py "$RUNNER_TEMP/rioplatense-smoke" "$RUNNER_TEMP/moonshine"
+      - name: Real two-step Spanish training, native INT8 export and streamed replay
+        if: matrix.size != 'scratch'
+        run: python scripts/smoke_rioplatense_training.py "$RUNNER_TEMP/rioplatense-smoke" "$RUNNER_TEMP/moonshine" "${{ matrix.size }}"
+      - name: Train randomly initialized VoxBridge CTC and replay dev clips
+        if: matrix.size == 'scratch'
+        run: |
+          python scripts/smoke_rioplatense_training.py "$RUNNER_TEMP/rioplatense-smoke" --prepare-only
+          python scripts/rioplatense_scratch.py --mode train --data "$RUNNER_TEMP/rioplatense-smoke/continual-prepared" --output "$RUNNER_TEMP/rioplatense-smoke/scratch" --stage full --epochs 2 --batch 2 --hidden 32 --device cpu
+          python scripts/rioplatense_scratch.py --mode evaluate --data "$RUNNER_TEMP/rioplatense-smoke/continual-prepared" --output "$RUNNER_TEMP/rioplatense-smoke/scratch" --stage full --device cpu
+          python -c "import json, pathlib, os; p=pathlib.Path(os.environ['RUNNER_TEMP'])/'rioplatense-smoke/scratch'; r=json.loads((p/'training-summary.json').read_text()); assert r['epoch']==2 and r['train_counts']['clips']==4; d=json.loads(next(p.glob('dev-*.json')).read_text()); assert all(v['n']==1 and v['errors']==0 for v in d['dev'].values())"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rioplatense-smoke-report
+          name: rioplatense-smoke-report-${{ matrix.size }}
           path: |
             ${{ runner.temp }}/rioplatense-smoke/run/full/complete.json
             ${{ runner.temp }}/rioplatense-smoke/run/full/summary.json
             ${{ runner.temp }}/rioplatense-smoke/runtime/export.json
             ${{ runner.temp }}/rioplatense-smoke/smoke-replay.json
             ${{ runner.temp }}/rioplatense-smoke/smoke-continual-replay.json
+            ${{ runner.temp }}/rioplatense-smoke/scratch/training-summary.json
+            ${{ runner.temp }}/rioplatense-smoke/scratch/dev-*.json
           if-no-files-found: warn

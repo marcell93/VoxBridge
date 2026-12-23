@@ -513,3 +513,72 @@ time and elapsed calendar/session time. If neither model meets the targets,
 publish the measured frontier and gaps instead of claiming a number of
 hours needed to reach the target. No model version is promoted solely for
 finishing the sweep or lowering WER.
+
+## Three-track local-only experiment
+
+The free-plan notebook now offers these model choices:
+
+| MODEL_SIZE | What runs |
+|---|---|
+| all (default) | Tiny, Small, and VoxBridge Scratch |
+| both | Tiny and Small |
+| tiny / small | Only that pretrained Spanish adaptation |
+| scratch | Only the randomly initialized VoxBridge acoustic model |
+
+Use `MODE=train`, `EXPERIMENT=rioplatense-v1`, `DATA_MODE=common-voice`,
+`BUDGET_MINUTES=180`, `INCUMBENT_VERSION=0`, and leave finalization disabled.
+Existing Small/Tiny directories and model settings are preserved. For the
+original model use `SCRATCH_STAGE=1h`, `SCRATCH_EPOCHS=20`, `SCRATCH_BATCH=16`.
+A single GPU/CPU session allocates the remaining time across the selected
+architectures sequentially. The less-explored Moonshine architecture goes
+first; scratch receives a separate turn. Unused time passes to later jobs;
+an in-progress training arm/epoch can exceed its soft budget. This does not
+guarantee all arms finish in one free Colab session. Reconnect and rerun
+with the same settings to preserve completed work.
+
+Next disconnect the GPU and use `MODE=evaluate` with a CPU runtime. Then use
+`MODE=compare` with `MODEL_SIZE=all` or `both` to score verified exports on
+the identical dev recordings, in the same CPU process and thread setting.
+The report includes WER, RTF, first-final timing, coverage, model bytes or
+scratch parameter bytes, training seconds and explicitly missing arms.
+It is research evidence only. If some candidates don't fit the CPU budget,
+run another comparison; never combine latency measurements from different
+machines to claim a paired result. Only one selected Moonshine architecture
+can currently enter the release workflow; cross-architecture incumbent
+promotion and scratch finalization require separate validation.
+
+### VoxBridge Scratch: original randomly initialized streaming ASR
+
+The project's third experiment is a compact causal acoustic model built in
+PyTorch, not an adapter to an existing speech model. The design uses a 64-band
+log-mel frontend (25 ms window, 10 ms hop, no centered look-ahead), a projection
+and two unidirectional GRU layers (128 hidden units), and character-level CTC
+with a fixed Spanish alphabet. It preserves overlapping frame samples,
+recurrent state and CTC collapse state across capture chunks. Its first final
+is emitted on explicit finish: it has no learned endpoint detector, external
+language model, pretrained weights or English training yet.
+
+The code trains with real backpropagation from random initialization on the
+same verified training prefixes, selects by separate dev CTC loss, and scores
+all dev clips by the same WER normalizer and virtual capture-clock harness.
+The trainer records clips excluded by infeasible CTC alignments and unknown
+characters; evaluation does not omit them. A training checkpoint includes
+current weights, optimizer, best weights, best epoch and actual per-epoch
+duration; completed epochs resume on reconnect, an interrupted epoch restarts.
+Use the same stage and settings to increase the epoch target, or a new
+experiment for changed settings. Scratch data is stored under its own
+`<experiment>-scratch-ctc/<stage>` directory, with no pretrained download.
+The checkpoint is not a deployment artifact. It is a genuine experiment in
+building our own model, not evidence that 15.3 hours is enough for a 5% WER.
+
+The no-paid-API Actions smoke now runs Tiny, Small and scratch on invented
+TTS inputs, exercising optimizer steps and real replay; it tests integration,
+not quality. Report actual GPU-hours and WER from the full real corpus only
+after completing the Colab experiments. The proposed 5% WER and bidirectional
+conversation objectives remain unchanged. Native Moonshine exports can be
+tried in the local HTTP adapter ([LOCAL_CPU.md](LOCAL_CPU.md)); the existing
+Rust HTTP path still processes completed VAD utterances.
+
+The user-supplied paid keys are exclusively for optional
+[matched reference benchmarks](LOCAL_REFERENCE.md). Nothing in this notebook
+sends audio to paid APIs or automatically uploads new weights to GitHub.
