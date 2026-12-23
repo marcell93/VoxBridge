@@ -233,6 +233,19 @@ def dispatch(owner, stage, commit, max_epochs, *, initialize=False, dry_run=Fals
         result = cli("kernels", "push", "-p", kernel, "--timeout", TIMEOUT_SECONDS, "--accelerator", "NvidiaTeslaT4")
         if result.returncode:
             safe_diagnostic(result)
+            # Provider CLI errors in this path are a single line. Remove URLs,
+            # credentials, long token-like strings, and control characters
+            # before logging a bounded human-readable message.
+            message = result.stderr.strip().splitlines()
+            if len(message) == 1:
+                clean = message[0]
+                for key, value in os.environ.items():
+                    if value and len(value) > 7 and any(word in key.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")):
+                        clean = clean.replace(value, "[redacted]")
+                clean = re.sub(r"https?://[^\s]+", "[URL]", clean)
+                clean = re.sub(r"[A-Za-z0-9_=-]{24,}", "[redacted]", clean)
+                clean = "".join(ch for ch in clean if ch.isprintable())
+                print("Kaggle CLI message:", clean[:300])
             raise RuntimeError("Kaggle launch failed or was ambiguous; verify status before another attempt")
     print(f"Submitted a single private GPU run: {refs[slot]}")
     return "submitted"
