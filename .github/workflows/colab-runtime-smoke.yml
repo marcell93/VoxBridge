@@ -1,0 +1,59 @@
+name: Colab runtime lifecycle smoke (explicit owner opt-in)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/colab_runtime_smoke.py'
+      - 'tests/test_colab_runtime_smoke.py'
+      - '.github/workflows/colab-runtime-smoke.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Check subscription or run one bounded synthetic CPU/T4 smoke
+        type: choice
+        options: [check, cpu, t4]
+        default: check
+permissions:
+  contents: read
+concurrency:
+  group: voxbridge-colab-runtime
+  cancel-in-progress: false
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -p test_colab_runtime_smoke.py -v
+  lifecycle:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' &&
+       contains(fromJSON('["colab-runtime-check","colab-cpu-smoke","colab-t4-smoke"]'), github.event.label.name) &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'research/local-translation-models') ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: One bounded lifecycle attempt (no automatic retry)
+        env:
+          COLAB_EXEC_OAUTH_JSON: ${{ secrets.COLAB_EXEC_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          MODE: ${{ inputs.mode || (github.event.label.name == 'colab-t4-smoke' && 't4') || (github.event.label.name == 'colab-cpu-smoke' && 'cpu') || 'check' }}
+        run: python scripts/colab_runtime_smoke.py run --mode "$MODE"
