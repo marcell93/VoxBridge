@@ -37,7 +37,7 @@ class RuntimeFiles:
         if (parsed.scheme != "https" or parsed.username or parsed.password or
                 parsed.query or parsed.fragment or parsed.port not in (None, 443) or
                 not any(host == h or host.endswith("." + h)
-                        for h in ("google.com", "googleapis.com", "googleusercontent.com"))):
+                        for h in ("google.com", "googleapis.com", "googleusercontent.com", "prod.colab.dev"))):
             raise Refused("Unrecognized runtime proxy origin")
         if not 1 <= chunk <= CHUNK:
             raise ValueError("Invalid transfer chunk size")

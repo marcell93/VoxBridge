@@ -56,8 +56,13 @@ class TestTransfer(unittest.TestCase):
             self.assertFalse(p.exists())
             self.assertFalse(p.with_suffix(".partial").exists())
 
+    def test_colab_production_proxy_origin(self):
+        self.mcp.tool.return_value["connectionInfo"]["url"]="https://runtime.us-east1-0.prod.colab.dev"
+        fs=RuntimeFiles(self.mcp,"runtimes/owned",request=self.request)
+        self.assertEqual(fs.base,"https://runtime.us-east1-0.prod.colab.dev")
+
     def test_untrusted_origin_path(self):
-        for url in ("https://google.com.evil.example","http://google.com","https://user@google.com","https://google.com/?x=1"):
+        for url in ("https://google.com.evil.example","https://prod.colab.dev.evil.example","http://google.com","https://user@google.com","https://google.com/?x=1"):
             self.mcp.tool.return_value["connectionInfo"]["url"]=url
             with self.assertRaises(Refused):
                 RuntimeFiles(self.mcp,"runtimes/owned",request=self.request)
