@@ -197,3 +197,10 @@ Tiny ES and Vosk ES deserve CPU testing on low-end hardware. Previous Soniox
 fluid WER across the matched 200 utterances was 8.04%; none of the measured
 configurations establishes superiority. Remaining jobs are in the linked
 run; do not silently assume successful completion or equivalence.
+
+### GPU notebook for Rioplatense Spanish
+
+See [the Colab training workflow](RIOPLATENSE_TRAINING.md) for licensed Common
+Voice v26 data intake, speaker-disjoint nested 1/4/8-hour/full LoRA arms,
+checkpoint persistence, native INT8 export and an explicitly frozen
+dev/test decision. No paid speech providers are involved.

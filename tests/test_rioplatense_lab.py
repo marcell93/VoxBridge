@@ -1,0 +1,98 @@
+import ast
+import csv
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from prepare_rioplatense import prepare_cv, write_wav, round_robin, prefix_budget
+from train_rioplatense import exact_dev_hours, stage_fingerprint, read_jsonl
+from evaluate_rioplatense import select_dev, cv_clips
+
+
+class DataTests(unittest.TestCase):
+    def test_disjoint_splits_and_benchmark_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench = root / "bench"
+            (bench / "audio").mkdir(parents=True)
+            rows = []
+            for i in range(1000):
+                wav = bench / "audio" / f"clip{i}.wav"
+                write_wav(wav, struct.pack("<h", i + 1) * 1600)
+                rows.append({"id": f"clip{i}", "sha256": hashlib.sha256(wav.read_bytes()).hexdigest(),
+                             "source": "es" if i < 500 else "en", "text": f"reservada {i}", "duration_ms": 100})
+            (bench / "manifest.json").write_text(json.dumps(rows))
+            cv = root / "cv"
+            (cv / "clips").mkdir(parents=True)
+            fields = ["client_id","path","sentence","up_votes","down_votes"]
+            examples = {
+                "test":[("test-speaker","t.mp3","prueba"),("test-speaker","t2.mp3","prueba extra")],
+                "dev":[("dev-speaker","d.mp3","validación"),("test-speaker","d2.mp3","otra cosa")],
+                "train":[("a","a.mp3","entrenamiento"),("b","b.mp3","otra frase"),
+                         ("c","c.mp3","¡PRUEBA!"),("dev-speaker","dd.mp3","otra"),
+                         ("x","xx.mp3","reservada 2"),("z","zz.mp3","audio duplicado"),
+                         ("a","a2.mp3","entrenamiento adicional")],
+            }
+            pcms = {}
+            for split, items in examples.items():
+                with (cv/f"{split}.tsv").open("w",newline="",encoding="utf-8") as f:
+                    writer=csv.DictWriter(f,fieldnames=fields,delimiter="\t")
+                    writer.writeheader()
+                    for speaker,name,sentence in items:
+                        (cv/"clips"/name).touch()
+                        pcms[name] = struct.pack("<h", 2000 + len(pcms)) * 1600
+                        writer.writerow(dict(client_id=speaker,path=name,sentence=sentence,up_votes=2,down_votes=0))
+            pcms["zz.mp3"] = struct.pack("<h", 1)*1600  # exact PCM from heldout
+            out=root/"prepared"
+            report=prepare_cv(cv,bench,out,decoder=lambda p: pcms[p.name])
+            self.assertEqual([report["splits"][s]["clips"] for s in ("train","dev","test")],[3,1,2])
+            self.assertEqual(report["discarded"]["train:duplicate-pcm"],1)
+            self.assertEqual(report["discarded"]["train:text-speaker-path-overlap"],3)
+            self.assertEqual(report["discarded"]["dev:text-speaker-path-overlap"],1)
+            train=read_jsonl(out/"manifests/train-full.jsonl")
+            self.assertEqual(stage_fingerprint(train), report["stages"]["full"]["sha256"])
+            self.assertEqual(len(list(cv_clips(out/"manifests/test.jsonl"))),2)
+            self.assertNotIn("test-speaker",json.dumps(report))
+
+    def test_nested_speaker_balanced_arm(self):
+        rows=[dict(speaker=s,audio=f"{s}{i}",samples=16000*3600) for s in ("a","b","c") for i in range(3)]
+        ordered=round_robin(rows)
+        self.assertEqual(len({r["speaker"] for r in ordered[:3]}),3)
+        self.assertEqual(ordered,round_robin(list(reversed(rows))))
+        self.assertEqual(prefix_budget(ordered,1),ordered[:1])
+        self.assertEqual(prefix_budget(ordered,4),ordered[:4])
+
+    def test_exact_dev_tail(self):
+        dev=[{"samples":1601},{"samples":93015},{"samples":32001}]
+        threshold=exact_dev_hours(dev)*3600*16000
+        self.assertGreater(threshold,sum(x["samples"] for x in dev[1:]))
+        self.assertLess(threshold,sum(x["samples"] for x in dev))
+
+
+class EvaluationTests(unittest.TestCase):
+    def test_gate_preserves_baseline_if_missing_utterances(self):
+        base={"n":20,"nonempty":20,"errors":0,"wer_pct":15,"reference_words":200}
+        reports={"baseline":base,"1h":dict(base,wer_pct=8,nonempty=19),"4h":dict(base,wer_pct=12)}
+        self.assertEqual(select_dev(reports),"4h")
+        self.assertEqual(select_dev({"baseline":base,"1h":dict(base,wer_pct=15)}),"baseline")
+        self.assertRaises(ValueError,select_dev,{"baseline":dict(base,errors=1)})
+        self.assertRaises(ValueError,select_dev,{"baseline":base,"4h":dict(base,n=19)})
+
+    def test_colab_notebook_is_valid_python_and_no_outputs(self):
+        notebook=json.loads((Path(__file__).resolve().parents[1]/"notebooks/voxbridge_rioplatense_training.ipynb").read_text())
+        self.assertEqual(notebook["nbformat"],4)
+        self.assertEqual(len({c["id"] for c in notebook["cells"]}),len(notebook["cells"]))
+        for cell in notebook["cells"]:
+            if cell["cell_type"]=="code":
+                ast.parse("".join(cell["source"]))
+                self.assertEqual(cell["outputs"],[])
+                self.assertIsNone(cell["execution_count"])
+
+
+if __name__ == "__main__":
+    unittest.main()
