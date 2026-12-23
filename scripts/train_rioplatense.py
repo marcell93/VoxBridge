@@ -67,6 +67,17 @@ def stage_fingerprint(rows):
                       ensure_ascii=False).encode()).hexdigest()
 
 
+def training_budget(clips, batch, epochs, max_steps, eval_every):
+    steps_per_epoch = math.ceil(clips / batch)
+    if max_steps < steps_per_epoch:
+        raise ValueError(f"Need at least {steps_per_epoch} steps for one full epoch; increase --max-steps or use a larger batch")
+    steps = min(max_steps, steps_per_epoch * epochs)
+    # Upstream early stopping cannot stop before every training batch has
+    # had a chance to run. The best checkpoint may still be step zero.
+    patience = max(3, math.ceil(steps_per_epoch / min(eval_every, steps)) + 1)
+    return steps_per_epoch, steps, patience
+
+
 def training_run(args):
     import numpy as np
     import torch
@@ -128,13 +139,15 @@ def training_run(args):
         dev_indices, _ = tail_split(domain_rows, dev_hours)
         if set(dev_indices) != set(range(len(take), len(domain_rows))):
             raise RuntimeError("Upstream dev selection changed; refusing to train")
-        max_steps = min(args.max_steps, max(1, math.ceil(len(take) / args.batch) * args.epochs))
+        steps_per_epoch, max_steps, patience = training_budget(
+            len(take), args.batch, args.epochs, args.max_steps, args.eval_every)
         settings = {"base_repo": source, "revision": revision, "stage": label,
                     "stage_sha256": data["stages"][label]["sha256"],
                     "dev_sha256": stage_fingerprint(dev),
                     "benchmark_manifest_sha256": data["benchmark_manifest_sha256"],
                     "seed": SEED, "sites": args.sites, "batch": args.batch,
-                    "rank": args.rank, "max_steps": max_steps, "device": args.device,
+                    "rank": args.rank, "max_steps": max_steps, "steps_per_epoch": steps_per_epoch,
+                    "patience": patience, "device": args.device,
                     "packages": packages, "trainer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "replay": "none (no approved Spanish general replay configured)"}
         arm = args.output / label
         done = arm / "complete.json"
@@ -154,7 +167,7 @@ def training_run(args):
         model = fit_adapter(checkpoint, processor, {"entries": domain_rows}, blob,
                 train_hours=None, dev_hours=dev_hours, replay_ratio=0., rank=args.rank,
                 lr=default_lr("lora", args.sites), batch_size=args.batch, max_steps=max_steps,
-                eval_every=min(args.eval_every, max_steps), patience=3,
+                eval_every=min(args.eval_every, max_steps), patience=patience,
                 warmup=min(100, max(1, max_steps // 10)), seed=SEED, device=args.device,
                 sites=args.sites, output_dir=arm, tag=f"es-{args.size}-{label}",
                 extra_summary=settings)
@@ -187,13 +200,13 @@ if __name__ == "__main__":
     parser.add_argument("--sites", choices=("decoder","encoder","both"), default="both")
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--batch", type=int, default=4)
-    parser.add_argument("--max-steps", type=int, default=1000)
+    parser.add_argument("--max-steps", type=int, default=5000)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--revision", help="Optional explicit immutable Hugging Face model revision")
     parser.add_argument("--device", choices=("cuda","cpu"), default="cuda")
     args = parser.parse_args()
     if not (1 <= args.batch <= 16 and 1 <= args.rank <= 32 and
-            1 <= args.max_steps <= 5000 and 1 <= args.epochs <= 10 and args.eval_every >= 1):
+            1 <= args.max_steps <= 20000 and 1 <= args.epochs <= 10 and args.eval_every >= 1):
         parser.error("Unsafe or invalid training limits")
     training_run(args)

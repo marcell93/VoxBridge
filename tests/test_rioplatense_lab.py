@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from prepare_rioplatense import prepare_cv, write_wav, round_robin, prefix_budget
-from train_rioplatense import exact_dev_hours, stage_fingerprint, read_jsonl
+from train_rioplatense import exact_dev_hours, stage_fingerprint, read_jsonl, training_budget
 from evaluate_rioplatense import select_dev, cv_clips
 
 
@@ -66,6 +66,13 @@ class DataTests(unittest.TestCase):
         self.assertEqual(ordered,round_robin(list(reversed(rows))))
         self.assertEqual(prefix_budget(ordered,1),ordered[:1])
         self.assertEqual(prefix_budget(ordered,4),ordered[:4])
+
+    def test_training_budget_requires_full_pass(self):
+        with self.assertRaisesRegex(ValueError, "one full epoch"):
+            training_budget(9903, 4, 2, 1000, 100)
+        steps, cap, patience = training_budget(9903, 4, 2, 5000, 100)
+        self.assertEqual((steps, cap), (2476, 4952))
+        self.assertGreaterEqual(patience * 100, steps)
 
     def test_exact_dev_tail(self):
         dev=[{"samples":1601},{"samples":93015},{"samples":32001}]

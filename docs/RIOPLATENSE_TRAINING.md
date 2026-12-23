@@ -26,7 +26,8 @@ TTS and two-way end-to-end audio remain separate gates.
      if the two original archives are present. No keys in code, output or GitHub.
 3. Run in order. Default `STAGES="1h"`, Small ES, rank 8 LoRA both
    encoder and decoder, batch 4. If CUDA OOM, reduce batch to 2 and choose a
-   **new** experiment name if settings differ. When satisfied, set
+   **new** experiment name if settings differ. The 5,000-step default is a safety cap;
+   increase if the selected batch size requires more steps per epoch. When satisfied, set
    `STAGES="all"` to run remaining 4 h, 8 h, full budgets that actually fit
    the filtered corpus. Completed arms are skipped on reconnect.
 4. Review dev WER; only after all arms are finished set `FINALIZE=True`.
@@ -48,7 +49,9 @@ TTS and two-way end-to-end audio remain separate gates.
   from the same pinned Spanish-specific HF revision; no sequential carryover.
 - Upstream `moonshine_voice.lora.fit_adapter` authentic training, real
   gradients, explicit dev tail built exclusively from the published dev split,
-  best-loss checkpoint including step zero. Never invoke the upstream default
+  best-loss checkpoint including step zero. Reject a step cap below one
+  full epoch and allow at least one pass before early stopping; the recorded
+  hours are the selected training pool, while steps and best-step report actual optimization. Never invoke the upstream default
   English Medium model, its English WER normalizer or English replay corpus.
   This **first experiment has no general-domain replay**. Later consider
   a separate rights-cleared Spanish replay ablation and keep the canary untouched.
@@ -108,3 +111,15 @@ Upstream references: [training](https://moonshine-voice.readthedocs.io/en/stable
 [Spanish Tiny](https://huggingface.co/moonshine-ai/moonshine-streaming-tiny-es),
 [Spanish Small](https://huggingface.co/moonshine-ai/moonshine-streaming-small-es),
 [MDC SDK](https://mozilla-data-collective.github.io/datacollective-python/).
+
+
+### Initial integration evidence (23 Dec 2026)
+
+[Hosted CPU smoke 51343473123](https://github.com/marcell93/VoxBridge/actions/runs/51343473123)
+passed all steps on commit `e48239a315eadcedf67988109bfefec89b8d66f9`.
+Actual Tiny Spanish optimization trained 122,880 of 27,138,241 parameters,
+ran two optimizer steps, selected step 2 (dev loss 1.8392 → 1.8329),
+saved a ~484 KB adapter and successfully exported/quantized/loaded the
+native streaming model and replayed a held-out invented TTS sentence.
+This is solely an implementation smoke, NOT evidence of lowering WER
+on the real Rioplatense corpus. GPU and large-corpus training remain pending.
