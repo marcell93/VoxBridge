@@ -98,6 +98,22 @@ class SchedulingTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 status("owner/k",lambda *a: result)
 
+    def test_private_missing_inventory_fallback(self):
+        def fake(refs):
+            def cli(*a):
+                if a[:2] == ("kernels", "status"):
+                    return subprocess.CompletedProcess(a,1,"","403 Forbidden")
+                if a[:2] == ("kernels", "list"):
+                    return subprocess.CompletedProcess(a,0,refs,"")
+                raise AssertionError(a)
+            return cli
+        self.assertEqual(status("owner/k",fake("No kernels found")),"missing")
+        self.assertEqual(status("owner/k",fake("ref,title\nowner/another,Another")),"missing")
+        with self.assertRaises(RuntimeError):
+            status("owner/k",fake("ref,title\nowner/k,Existing"))
+        with self.assertRaises(RuntimeError):
+            status("owner/k",fake("ref,title\nsomeone/other,Wrong owner"))
+
     def test_initial_daily_limit_and_busy(self):
         missing={"a":"missing","b":"missing"}
         self.assertEqual(choose(missing,{},TODAY,allow_initialize=False,max_epochs=60)[1],"needs-explicit-initialization")

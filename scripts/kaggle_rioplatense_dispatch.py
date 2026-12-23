@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
+import io
 from datetime import date, datetime, timezone
 import json
 import math
@@ -36,13 +38,44 @@ def command(*args):
     return subprocess.run(["kaggle", *map(str, args)], text=True, capture_output=True, timeout=300)
 
 
+def absent_from_inventory(ref, cli):
+    """A status endpoint can deny access to a not-yet-created private kernel.
+
+    Require a successful authenticated inventory instead of assuming a 403
+    means absence. Search only owned notebooks and paginate; unknown response
+    shapes or an existing ref always fail closed.
+    """
+    page_size = 100
+    owner = ref.split("/", 1)[0]
+    for page in range(1, 21):
+        result = cli("kernels", "list", "--mine", "--csv", "--page-size", page_size, "-p", page)
+        if result.returncode:
+            return False
+        output = result.stdout.strip()
+        if re.fullmatch(r"(?i)no kernels found\.?", output):
+            return True
+        rows = list(csv.reader(io.StringIO(output)))
+        if not rows or not rows[0] or rows[0][0].strip().lower() != "ref":
+            return False
+        refs = [row[0].strip() for row in rows[1:] if row]
+        if any(not v.startswith(owner + "/") for v in refs) or ref in refs:
+            return False
+        if len(refs) < page_size:
+            return True
+    return False
+
+
 def status(ref, cli=command):
     result = cli("kernels", "status", ref)
     if result.returncode:
         out = result.stdout + "\n" + result.stderr
         if re.search(r"(?i)(?:\b404\b.{0,80}\bnot found\b|\bnot found\b.{0,80}\b404\b)", out):
             return "missing"
-        raise RuntimeError("Kaggle status request failed; inspect the account before retrying")
+        if not re.search(r"(?i)\b401\b|unauthenticated|invalid token", out) and absent_from_inventory(ref, cli):
+            return "missing"
+        # Log classifications only, never response bodies or signed URLs.
+        codes = sorted(set(re.findall(r"\b(?:400|401|403|404|409|429|500|502|503)\b", out)))
+        raise RuntimeError(f"Kaggle status request failed (HTTP classifications: {codes}); inspect the account before retrying")
     match = re.search(r'(?i)has status\s*["\']?(?:KernelWorkerStatus\.)?([a-z_]+)', result.stdout)
     if not match:
         raise RuntimeError("Unrecognized Kaggle notebook status; no launch")
