@@ -214,3 +214,126 @@ license). Pin the exact version and checksum in VoxBridge and keep the
 previous validated model as a rollback. Never commit API keys, private
 transcripts, dataset clips, partial adapters or every checkpoint. No runtime
 default or weights were changed by this companion.
+
+## Continuous-learning integration: review of modified Colab (23 Dec 2026)
+
+The supplied notebook was reviewed as source only (18 cells). It had a
+useful Drive mounting fix: the active shortcut was named `VoxBridge (1)`,
+and copying archives locally avoided repeated Drive I/O. The YouTube cell
+only downloaded the latest video, cut ten arbitrary 10-second clips, and
+stored them temporarily. It **did not generate labels, build a usable
+training manifest, train from any video, detect saturation, or persist the
+new corpus**. Diagnostics also recursively moved files in Drive, remounted
+Drive and rewrote the input receipt without comparing its identity. Those
+diagnostics, account identity outputs and unrestricted downloading are not
+copied to this repository.
+
+The free-plan notebook now resolves the top-level Drive folder by the existing
+experiment or complete dataset; when ambiguous, set `DRIVE_FOLDER` to the
+exact path component (e.g. `VoxBridge (1)`). The Common Voice and reserved
+benchmark archives are copied atomically to VM disk with pinned SHA-256,
+reused when valid, and never moved recursively or overwritten in Drive.
+All original experiment receipts and checkpoints remain unchanged.
+The original Common Voice dataset snapshot SHA-256 is
+`0c69b1e1f49b02afbe2f99af90651b8867cf5c7e9ea02137c995518e575546ec`.
+
+### Authorized conversation corpus (optional)
+
+The channel [El Espectador 810](https://www.youtube.com/@elespectador810) is
+a candidate *source* for natural Uruguayan conversational speech, not an
+authorized dataset by default. Obtain permission for the recording and training
+use and obtain files through a permitted method. YouTube availability or
+automatic captions alone do not confer training rights. Do not include private
+calls without appropriate consent. Diversify across domains and speakers.
+
+Store the private manifest and authorized media in
+`MyDrive/<VoxBridge folder>/datasets/continual/`. Each line of
+`sources.jsonl` is a JSON object for one aligned, verified 0.5–25 second
+clip; use stable pseudonymous speaker IDs and session/recording IDs. Use a
+single source ID per original media file. Assign entire recordings and
+speakers to one split. Example schema (illustrative placeholders, not data or
+permission granted by this project):
+
+```json
+{"audio":"media/authorized-interview.wav","audio_sha256":"<sha256 of the full file>","source_id":"recording-001","speaker":"speaker-012","session":"session-001","split":"train","start_ms":10400,"end_ms":16800,"text":"<independently verified aligned transcript>","license":"<actual license>","permission_reference":"<private permission record>","rights_confirmed":true,"transcript_verified":true}
+```
+
+If you have authorized recordings but no labels, install the optional
+`faster-whisper` package in a CPU environment and generate *draft* labels:
+
+```bash
+python -m pip install faster-whisper
+python scripts/draft_rioplatense_segments.py --media /path/to/continual/media/interview.wav \
+  --out /path/to/continual/draft-recording-001.jsonl --source-id recording-001 \
+  --permission-reference 'private permission record' --license 'actual license' \
+  --split train --authorized-source
+```
+
+The draft teacher detects speech and supplies segment times; low-confidence or
+out-of-range segments are discarded. It does NOT mark labels verified. Review
+the transcript against the audio, fill stable speaker IDs, correct segment
+boundaries when needed and set `transcript_verified: true` only after checking.
+Merge approved entries into the private manifest. The program refuses
+unverified labels, unauthorized entries and unsafe file paths; it checks
+source media SHA-256, exact PCM/text overlap, overlapping time ranges, and
+speaker/session/source/file splits against the preserved Common Voice and
+reserved evaluation corpus. It cannot detect every near-duplicate, speaker
+identity collision across data providers or wrong human annotation.
+
+For a first meaningful continual snapshot, require at least 30 minutes of
+new approved train segments, 30 separate conversation dev clips and 30
+separate conversation test clips. Current policy selects at most four hours
+of new train audio and 12,000 total train clips, preserving the original
+Common Voice training data as replay. The nested arms favor up to 60% new
+duration while new clips remain available; the actual ratio depends on the
+available material and duration/clip cap. This is independent training from
+the pinned base with old+new data, **not** exact optimizer resume nor
+incremental distillation from previous candidate weights. Include prior
+approved conversations in subsequent manifests; a fresh manifest hash
+creates a separate experiment. The original Common Voice dev/test remains
+unchanged; conversation dev/test never enters training.
+
+Set `DATA_MODE=continual` in the free notebook after preparing the manifest.
+Use `MODE=plan` in CPU, then `MODE=train` in GPU and `MODE=evaluate` in CPU.
+The current authorized-data integration doesn't run a background crawler:
+when the GPU quota runs out or there is no new approved material, stop
+without burning resources and resume on the next permitted session.
+External conversation dev is additionally scored against the incumbent, and
+both dev screens must pass before finalization.
+
+### Versioned model proposals, not automated deployment
+
+The first incumbent is v0 (the pinned pretrained baseline; no release has
+yet been approved). Future incumbents are loaded only from
+`models/vNNNN/manifest.json` and `ort/` in Drive, where the manifest
+declares `status: "approved"`, `windows_end_to_end_validated: true` and
+records the exact runtime hashes. Set `INCUMBENT_VERSION` in the notebook.
+Compare each candidate to the **current approved incumbent**, not just the
+original baseline.
+
+Once a matched same-runtime dev pair passes the research gates, explicitly
+select a pair file and run `MODE=finalize` with `CONFIRM_FINALIZE` enabled
+on CPU. The exact candidate/previous version and runtime hashes are frozen
+before test access. The release evaluator measures the untouched Common Voice
+test, the same 100 reserved Spanish clips, 30 paced replays, and independent
+conversation test when present. If every required gate passes, it saves
+`release-evaluation/candidate-proposal.json` with version = incumbent + 1.
+If any gate fails, retain the incumbent and do not generate a version
+proposal. The gates are intentionally conservative; recurring experiments
+must use fresh independent conversation holdouts and must not tune against
+previously observed test results.
+
+A proposal **is not a production release or automatic GitHub push**.
+Require Windows target-device and end-to-end bidirectional conversation
+validation first. After manual approval, publish only the approved runtime
+as a versioned artifact/release with checksums, update the repository's
+version pointer through a reviewed PR, and retain the previous approved
+version for rollback. No raw transcripts, private permission references,
+credentials, checkpoints or unapproved model weights are sent to GitHub.
+No video-derived model or new full GPU quality result has been measured.
+
+The prior free-plan commit's three GitHub workflows, including real Tiny
+training/export/replay smoke, completed successfully:
+[Rioplatense smoke](https://github.com/marcell93/VoxBridge/actions/runs/51370268483),
+[audio tests](https://github.com/marcell93/VoxBridge/actions/runs/51370268554),
+and [local translation lab](https://github.com/marcell93/VoxBridge/actions/runs/51370268521).

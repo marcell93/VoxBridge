@@ -138,6 +138,19 @@ def paired_evaluate(args, data, completed):
         return
     configure_cpu(args.threads)
     base = json.loads((args.output / "base.json").read_text())
+    incumbent = None
+    incumbent_version = 0
+    incumbent_hashes = None
+    if args.incumbent:
+        registry = json.loads((args.incumbent/"manifest.json").read_text())
+        if (registry.get("status") != "approved" or registry.get("windows_end_to_end_validated") is not True or
+                registry["size"] != args.size or type(registry["version"]) is not int or registry["version"] < 1):
+            raise ValueError("Invalid incumbent model manifest")
+        incumbent = args.incumbent/"ort"
+        incumbent_hashes = tree_hash(incumbent)
+        if incumbent_hashes != registry["runtime_files"]:
+            raise ValueError("Incumbent runtime hash mismatch")
+        incumbent_version = registry["version"]
     pinned = Path(snapshot_download(base["repo"], revision=base["revision"],
                     allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken"]))
     arch = ModelArch.TINY_STREAMING if args.size == "tiny" else ModelArch.SMALL_STREAMING
@@ -149,6 +162,14 @@ def paired_evaluate(args, data, completed):
     if stage_fingerprint(read_jsonl(manifest)) != data["splits"]["dev"]["sha256"]:
         raise ValueError("Dev manifest changed")
     clips = list(cv_clips(manifest))
+    continual = data.get("continual")
+    external_clips = None
+    if continual:
+        external = args.data/"manifests/continual-dev.jsonl"
+        if stage_fingerprint(read_jsonl(external)) != continual["dev"]["sha256"]:
+            raise ValueError("Continual dev manifest changed")
+        external_clips = [(dict(row, origin="authorized-conversation-dev"), pcm)
+                          for row,pcm in cv_clips(external)]
     # New process/unique run every time: never compare fresh latency with older
     # cached measurements from a different session. No evaluation on the test set.
     group = args.output / "free-eval"
@@ -162,10 +183,12 @@ def paired_evaluate(args, data, completed):
     work.mkdir(parents=True)
     report = {"session": session.name, "size": args.size, "threads": args.threads,
               "moonshine_voice": version("moonshine-voice"), "dev_sha256": data["splits"]["dev"]["sha256"],
+              "continual_dev_sha256": continual["dev"]["sha256"] if continual else None,
+              "incumbent_version":incumbent_version,
               "comparisons": {}, "not_a_deployment_approval": True}
 
     def score(stage, ckpt):
-        runtime = get_local_export(ckpt, tokenizer, runtimes / stage, args.upstream, work)
+        runtime = incumbent if stage == "baseline" and incumbent else get_local_export(ckpt, tokenizer, runtimes / stage, args.upstream, work)
         # Copy to VM disk, avoiding Drive latency during inference.
         local = work / (stage + "-ort")
         shutil.copytree(runtime, local)
@@ -174,7 +197,13 @@ def paired_evaluate(args, data, completed):
         path = session / (stage + ".json")
         try:
             score_runtime(local, args.size, clips, path, args.threads)
-            return json.loads(path.read_text())
+            primary = json.loads(path.read_text())
+            extra = None
+            if external_clips:
+                extra_path = session/(stage+"-continual-dev.json")
+                score_runtime(local,args.size,external_clips,extra_path,args.threads)
+                extra = json.loads(extra_path.read_text())
+            return primary,extra
         finally:
             shutil.rmtree(local)
 
@@ -186,7 +215,10 @@ def paired_evaluate(args, data, completed):
         record = json.loads(old.read_text())
         if (record["dev_sha256"] == report["dev_sha256"] and record["base_revision"] == base["revision"]
                 and record["threads"] == args.threads and record["moonshine_voice"] == report["moonshine_voice"]
-                and record.get("policy") == 1):
+                and record.get("continual_dev_sha256") == report["continual_dev_sha256"]
+                and record.get("incumbent_version") == incumbent_version
+                and (not incumbent or record.get("baseline_runtime_files") == incumbent_hashes)
+                and record.get("policy") == 3):
             prior.append(record)
     for stage, rec in completed.items():
         if not args.remeasure and any(r["stage"] == stage and r["checkpoint_files"] == rec["checkpoint_files"] for r in prior):
@@ -197,13 +229,21 @@ def paired_evaluate(args, data, completed):
         return
     if time.monotonic() >= deadline:
         return
-    b = score("baseline", pinned)
+    b, b_external = score("baseline", pinned)
     for stage in pending:
         if time.monotonic() >= deadline:
             break  # never kill a running evaluation; preserve completed comparisons
-        c = score(stage, args.output / stage / "adapted")
+        c, c_external = score(stage, args.output / stage / "adapted")
         result = comparison(b, c)
-        record = {"policy": 1, "stage": stage, "base_revision": base["revision"],
+        external_result = comparison(b_external,c_external) if external_clips else None
+        if external_result is not None:
+            result["continual_dev"] = external_result
+            if not external_result["eligible_for_further_testing"]:
+                result["eligible_for_further_testing"] = False
+                result["reasons"].append("continual-dev-regression-or-insufficient-gain")
+        record = {"policy": 3, "stage": stage, "base_revision": base["revision"],
+                  "incumbent_version":incumbent_version,
+                  "continual_dev_sha256": report["continual_dev_sha256"],
                   "dev_sha256": report["dev_sha256"], "threads": args.threads,
                   "moonshine_voice": report["moonshine_voice"], "checkpoint_files": completed[stage]["checkpoint_files"],
                   "baseline_runtime_files": b["model_files"], "candidate_runtime_files": c["model_files"],
@@ -250,6 +290,7 @@ if __name__ == "__main__":
     p.add_argument("--budget-minutes", type=int, default=180)
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--remeasure", action="store_true")
+    p.add_argument("--incumbent",type=Path,help="Approved version folder containing manifest.json and ort/")
     a = p.parse_args()
     if not (1 <= a.budget_minutes <= 660 and 1 <= a.batch <= 16 and
             1 <= a.max_steps <= 20000 and 1 <= a.threads <= 16):
