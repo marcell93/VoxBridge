@@ -582,3 +582,9 @@ Rust HTTP path still processes completed VAD utterances.
 The user-supplied paid keys are exclusively for optional
 [matched reference benchmarks](LOCAL_REFERENCE.md). Nothing in this notebook
 sends audio to paid APIs or automatically uploads new weights to GitHub.
+
+## Additional free GPU provider
+
+See [Kaggle continual training](KAGGLE_TRAINING.md) for the private,
+checkpointed Scratch campaign and owner-opt-in GitHub scheduler. This
+complements the Colab GPU lab without remote-control workarounds.

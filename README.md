@@ -268,3 +268,10 @@ at your option.
 Historical Soniox experiments: [docs/STREAMING.md](docs/STREAMING.md). Optional reference: [docs/LOCAL_REFERENCE.md](docs/LOCAL_REFERENCE.md).
 Historical paid API cost estimates: [docs/COSTS.md](docs/COSTS.md).
 
+
+### Optional free GPU training backend
+
+The [Kaggle continual-training lab](docs/KAGGLE_TRAINING.md) can automatically
+schedule bounded Scratch experiments and resume verified private checkpoints.
+Colab remains available for Tiny/Small fine-tuning. No cloud training provider
+is part of local conversation inference.
