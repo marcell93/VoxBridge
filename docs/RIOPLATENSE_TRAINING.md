@@ -391,3 +391,125 @@ The continual-integration revision
 and [local translation lab](https://github.com/marcell93/VoxBridge/actions/runs/51374019551).
 These checks validate the implementation, not a new Common Voice WER or
 a model release.
+
+## Time-to-target experiment: <5% WER and real conversations (23 Dec 2026)
+
+**Status: hypothesis and measured pilot, not a target achieved.** Distinguish
+recorded audio hours, elapsed GPU training time, total Colab session time
+(including data preparation and interruptions), and CPU evaluation time.
+A small error rate alone does not establish conversational usability.
+
+### First full learning curve
+
+The existing private `input-data.json` and `1h/complete.json` receipts record
+651 clips (1.001 h), Small ES, rank 8, both sites, batch 4, CUDA, 326 actual
+steps, and **128.449 seconds** elapsed in the training arm (including its
+validation and checkpoint saving; excluding shared preprocessing/downloads).
+The separate 266-clip dev reports recorded 7.09% baseline and 6.86% adapted
+WER. The remaining arms are not measured yet. The recorded time implies
+0.394 seconds per step, not a hardware-independent speed rating.
+
+| Independent arm | Selected audio hours | Train clips | Planned steps (2 epochs, 5,000 cap) | Arm time at pilot rate | Conservative scheduler estimate | Dev WER |
+|---|---:|---:|---:|---:|---:|---:|
+| Pretrained v0 | 0 | 0 | 0 | 0 | — | 7.09% |
+| 1h (completed) | 1.001 | 651 | 326 | 128.449 s (observed) | — | 6.86% |
+| 4h | 4.001 | 2,609 | 1,306 | 8.58 min | 20.17 min | pending |
+| 8h | 8.000 | 5,244 | 2,622 | 17.22 min | 37.45 min | pending |
+| full | 15.317 | 9,903 | 4,952 | 32.52 min | 68.05 min | pending |
+
+The remaining arms sum to approximately **58.3 minutes** at the pilot rate.
+The existing planner uses `ceil(steps * worst_observed_seconds_per_step * 2
++ 180)` for each arm and reserves five minutes of session overhead: the
+current projection is approximately **130.7 minutes**, nominally fitting
+the 180-minute GPU budget. This excludes unpredictable downloads/preparation,
+resource contention, Colab quota/disconnects and separate CPU evaluation.
+Early stopping, GPU type, clip duration and batch padding affect actual time;
+never report these estimates as completed GPU-hours. All arms start from the
+same pinned base, not sequentially from one another. The full arm includes
+the previous subsets; the total audio selected across experiments is not
+unique corpus duration.
+
+1. Continue the existing Small experiment with `MODE=train`,
+   `BUDGET_MINUTES=180`, `MAX_STEPS=5000`, `BATCH=4`, `SITES=both`.
+   Leave finalization off. Re-run if the free session ends; do not change
+   experiment identity just to continue missing arms.
+2. Switch to CPU, `MODE=evaluate`. Run all completed arms against v0 in the
+   same runtime with matching threads, quantization and clips. Record each
+   arm's actual steps, elapsed seconds from its receipt and cumulative
+   experimental GPU time as well as CPU export/evaluation durations; include
+   environment, seed, dataset hashes, WER, error counts and coverage, critical
+   lexical errors, real-time factor and p50/p95 timing. Collect setup/restart
+   time separately. Mark missing/not measured explicitly.
+3. Plot dev WER and latency vs unique input hours and vs cumulative measured
+   GPU hours. Choose the smallest/fastest eligible arm. Do not fit a linear
+   WER extrapolation from one adapted data point or assume more audio/epochs
+   must help. If 5% is not reached or improvement plateaus, study remaining
+   error categories, add authorized diverse natural conversational data
+   with verified labels and independent conversation dev/test, compare
+   encoder/decoder sites and Tiny/Small under the same evidence policy.
+   New data, seeds, batch sizes or optimization settings require distinct
+   experiment identities. The amount of GPU time to reach 5% is unknown
+   until a passing model is observed; report failed experiments as part of
+   the total research compute, not just the winning checkpoint.
+4. Select on dev only. Freeze the candidate and metric policy before
+   one-time held-out evaluation; do not repeatedly tune against the test.
+   Report uncertainty (speaker/session-cluster bootstrap where feasible)
+   and sample counts. The 5% target requires separately measured Spanish
+   WER below 5% on representative held-out spontaneous speech, not only
+   read Common Voice or synthetic phrases. English WER and translation
+   quality need separate evaluation; this experiment changes Spanish ASR
+   only. If the target is missed, retain v0 and document the miss.
+
+### Speed is a separate optimization track
+
+Merged LoRA changes weights, not the dense forward-pass architecture
+([LoRA paper](https://arxiv.org/abs/2106.09685);
+[Moonshine customization](https://github.com/moonshine-ai/moonshine/blob/main/docs/models/domain-customization.md)).
+It may improve recognition and reduce unnecessary decoding/corrections,
+but cannot guarantee a faster inference or fewer FLOPs. The pilot's
+unpaired Colab p95 final latency was 683 ms baseline versus 1,181 ms adapted,
+and p95 RTF 0.696 versus 0.859; these are **not** a controlled speed comparison
+or end-to-end speech translation. Keep the paired regression gates.
+
+Compare original and adapted Small INT8 on the same Windows target and
+benchmark Tiny INT8 as a separate trained candidate; optimize ONNX kernels,
+CPU thread allocation, streaming frame/chunk size, endpointing, stable partial
+hypotheses, and concurrent incremental translation/TTS. Quantization is
+already part of the current export, not an additional speedup to assume.
+If needed, test a smaller student via distillation from a more accurate
+teacher using licensed labels, and assess any quality regression. Training
+hardware time does not imply inference time on another device.
+
+### Proposed research acceptance for real-world use
+
+The following are engineering targets (not measured results, universal
+human-perception thresholds, or automatic release gates). They complement
+the existing conservative release checks and need real hardware validation.
+
+| Metric | Proposed target |
+|---|---|
+| Spanish ASR WER | <5% on representative independent conversational speech; report read speech separately |
+| Streaming ASR speed | p95 real-time factor <=0.5 (compute headroom), no lost utterances, no increase in critical number/negation errors |
+| Speech-to-speech latency | p50 <=0.5 s and p95 <=1.5 s from the end of a translatable source segment to first audible translated output; report onset-to-output delay separately |
+| Sustained conversation | 30 minutes or more; no growing audio queue, drops or unresolved overlap; measure bidirectional load |
+| Translation quality | Human bilingual assessment of meaning, polarity, numbers, terminology, omissions, naturalness; report ES→EN and EN→ES separately |
+| Local resource footprint | CPU utilization, RAM, sustained thermals, and end-to-end operation with no paid API/network inference |
+
+Run on the intended Windows CPU class (including modest hardware); record
+device, OS, thread count, runtime versions, audio routing, and actual
+segment boundaries. Use at least 200 held-out conversational turns across
+both directions from multiple speakers/sessions, varied noise, pauses,
+interruptions and spontaneous phrasing, plus a long live-call test.
+Compare the same inputs/configuration and expose p50/p95/worst-case
+latency for ASR, translation, TTS and end-to-end playback. Record whether
+audio was intelligible and whether dialog required repeats. An ASR-only
+benchmark is insufficient to declare the system ready.
+
+For the final research report, state the first experimentally observed
+candidate satisfying **both** the quality and speed targets, its unique
+training audio hours, actual successful GPU-arm time, cumulative research
+GPU time (include interrupted/repeated attempts if known), CPU evaluation
+time and elapsed calendar/session time. If neither model meets the targets,
+publish the measured frontier and gaps instead of claiming a number of
+hours needed to reach the target. No model version is promoted solely for
+finishing the sweep or lowering WER.
