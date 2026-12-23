@@ -1,0 +1,48 @@
+name: Colab API eligibility (read-only)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/colab_api_probe.py'
+      - 'tests/test_colab_api_probe.py'
+      - '.github/workflows/colab-api-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -p test_colab_api_probe.py -v
+  probe:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name == 'colab-probe' &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'research/local-translation-models') ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: List eligible runtime specs (no provisioning)
+        env:
+          COLAB_OAUTH_JSON: ${{ secrets.COLAB_OAUTH_JSON }}
+        run: python scripts/colab_api_probe.py probe
