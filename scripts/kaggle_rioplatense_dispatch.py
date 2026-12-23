@@ -55,6 +55,15 @@ def safe_diagnostic(result):
     print(json.dumps({"exit": result.returncode, "exception_types": errors[-3:],
                       "missing_modules": modules[-3:], "tags": tags,
                       "stdout_lines": len(result.stdout.splitlines()), "stderr_lines": len(result.stderr.splitlines())}))
+    message = result.stderr.strip().splitlines()
+    if len(message) == 1:
+        clean = message[0]
+        for key, value in os.environ.items():
+            if value and len(value) > 7 and any(word in key.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")):
+                clean = clean.replace(value, "[redacted]")
+        clean = re.sub(r"https?://[^\s]+", "[URL]", clean)
+        clean = re.sub(r"[A-Za-z0-9_=-]{24,}", "[redacted]", clean)
+        print("Kaggle CLI message:", "".join(ch for ch in clean if ch.isprintable())[:300])
 
 
 def absent_from_inventory(ref, cli):
@@ -84,6 +93,8 @@ def absent_from_inventory(ref, cli):
             return False
         refs = [row[0].strip() for row in rows[1:] if row]
         if any(not v.startswith(owner + "/") for v in refs) or ref in refs:
+            print(json.dumps({"owned_inventory_target_present": ref in refs,
+                              "unexpected_owner": any(not v.startswith(owner + "/") for v in refs)}))
             return False
         if len(refs) < page_size:
             return True
@@ -233,19 +244,6 @@ def dispatch(owner, stage, commit, max_epochs, *, initialize=False, dry_run=Fals
         result = cli("kernels", "push", "-p", kernel, "--timeout", TIMEOUT_SECONDS, "--accelerator", "NvidiaTeslaT4")
         if result.returncode:
             safe_diagnostic(result)
-            # Provider CLI errors in this path are a single line. Remove URLs,
-            # credentials, long token-like strings, and control characters
-            # before logging a bounded human-readable message.
-            message = result.stderr.strip().splitlines()
-            if len(message) == 1:
-                clean = message[0]
-                for key, value in os.environ.items():
-                    if value and len(value) > 7 and any(word in key.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")):
-                        clean = clean.replace(value, "[redacted]")
-                clean = re.sub(r"https?://[^\s]+", "[URL]", clean)
-                clean = re.sub(r"[A-Za-z0-9_=-]{24,}", "[redacted]", clean)
-                clean = "".join(ch for ch in clean if ch.isprintable())
-                print("Kaggle CLI message:", clean[:300])
             raise RuntimeError("Kaggle launch failed or was ambiguous; verify status before another attempt")
     print(f"Submitted a single private GPU run: {refs[slot]}")
     return "submitted"

@@ -29,7 +29,7 @@ jobs:
     # Secrets never available to fork PRs or ordinary push/test runs.
     if: >-
       (github.event_name == 'pull_request' &&
-       (github.event.label.name == 'kaggle-bootstrap' || github.event.label.name == 'kaggle-next') &&
+       (github.event.label.name == 'kaggle-bootstrap' || github.event.label.name == 'kaggle-next' || github.event.label.name == 'kaggle-inspect') &&
        github.event.sender.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner) ||
@@ -141,5 +141,6 @@ jobs:
         run: |
           opts=()
           if [[ "$INITIALIZE" == true ]]; then opts+=(--initialize); fi
+          if [[ "${{ github.event.label.name == 'kaggle-inspect' }}" == true ]]; then opts+=(--dry-run); fi
           python scripts/kaggle_rioplatense_dispatch.py --owner "$KAGGLE_OWNER" --stage "$STAGE" \
             --commit "$(git rev-parse HEAD)" --max-epochs "$MAX_EPOCHS" "${opts[@]}"
