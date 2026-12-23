@@ -337,3 +337,57 @@ training/export/replay smoke, completed successfully:
 [Rioplatense smoke](https://github.com/marcell93/VoxBridge/actions/runs/51370268483),
 [audio tests](https://github.com/marcell93/VoxBridge/actions/runs/51370268554),
 and [local translation lab](https://github.com/marcell93/VoxBridge/actions/runs/51370268521).
+
+### Reproducible free-plan session (23 Dec 2026)
+
+Both Colab notebooks are maintained in English in the repository, including
+instructions, code comments, progress messages and errors. Spanish source
+transcripts and evaluation labels remain in their original language. Use the
+versioned [free-plan notebook](../notebooks/voxbridge_rioplatense_free.ipynb)
+for the staged workflow; the original
+[training notebook](../notebooks/voxbridge_rioplatense_training.ipynb) remains
+available for the original experiment.
+
+The recommended first GPU session continues the existing Small ES experiment
+with these Colab form values:
+
+| Parameter | Value |
+|---|---|
+| MODE | train |
+| INCUMBENT_VERSION | 0 (pretrained baseline) |
+| FINALIZE_PAIR | empty |
+| CONFIRM_FINALIZE | false |
+| BUDGET_MINUTES | 180 |
+| REMEASURE | false |
+| MODEL_SIZE | small |
+| SITES | both |
+| BATCH | 4 |
+| MAX_STEPS | 5000 |
+| EXPERIMENT | rioplatense-v1 |
+| DRIVE_FOLDER | auto |
+| DATA_MODE | common-voice |
+
+Use a GPU runtime and run the notebook in order. Auto folder detection is
+restricted to known VoxBridge directories; if it reports ambiguity, set
+`DRIVE_FOLDER` to the exact existing folder name (for example
+`VoxBridge (1)`). Do not create a second experiment or move its receipts merely
+to change the interface language. The time budget is a scheduling estimate,
+not a guarantee of free GPU availability. After a completed training arm,
+switch to a CPU runtime with `MODE=evaluate` and leave the other experiment
+settings unchanged. Keep finalization disabled until reviewing the paired
+dev evidence. Use `DATA_MODE=continual` only with a prepared, authorized,
+verified conversation manifest.
+
+The GitHub notebook is the canonical reproducible source; a Drive copy and
+its Colab form changes are independent and are not automatically pushed to
+GitHub. Save experiment results in Drive, document aggregate evidence in the
+same research PR, and propose a new model version only after the release
+gates pass. Updating explanatory text does not change experiment settings or
+require restarting an active training session.
+
+The continual-integration revision
+`7ad3af388f090801bdd9c15ecc67548521b13a1f` passed the
+[real Tiny CPU training/export/replay smoke](https://github.com/marcell93/VoxBridge/actions/runs/51374019621)
+and [local translation lab](https://github.com/marcell93/VoxBridge/actions/runs/51374019551).
+These checks validate the implementation, not a new Common Voice WER or
+a model release.
