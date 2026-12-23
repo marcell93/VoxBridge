@@ -91,10 +91,14 @@ def absent_from_inventory(ref, cli):
         if not rows or not rows[0] or rows[0][0].strip().lower() != "ref":
             safe_diagnostic(result)
             return False
-        refs = [row[0].strip() for row in rows[1:] if row]
+        refs = [re.sub(r"^https://(?:www\.)?kaggle\.com/code/", "", row[0].strip()).rstrip("/")
+                for row in rows[1:] if row]
         if any(not v.startswith(owner + "/") for v in refs) or ref in refs:
+            owners = sorted({v.split("/", 1)[0] for v in refs
+                             if re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", v, re.I)})
             print(json.dumps({"owned_inventory_target_present": ref in refs,
-                              "unexpected_owner": any(not v.startswith(owner + "/") for v in refs)}))
+                              "unexpected_owner": any(not v.startswith(owner + "/") for v in refs),
+                              "inventory_owners": owners, "inventory_count": len(refs)}))
             return False
         if len(refs) < page_size:
             return True

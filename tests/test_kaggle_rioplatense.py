@@ -110,6 +110,7 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(status("owner/k",fake("No kernels found")),"missing")
         self.assertEqual(status("owner/k",fake("Kernels not found")),"missing")
         self.assertEqual(status("owner/k",fake("ref,title\nowner/another,Another")),"missing")
+        self.assertEqual(status("owner/k",fake("ref,title\nhttps://www.kaggle.com/code/owner/another,Another")),"missing")
         with self.assertRaises(RuntimeError):
             status("owner/k",fake("ref,title\nowner/k,Existing"))
         with self.assertRaises(RuntimeError):
