@@ -204,7 +204,7 @@ class Mcp:
         self.rpc("notifications/initialized", {}, notification=True)
 
     def tool(self, name, arguments, timeout=30):
-        if name not in ("get_subscription", "execute_code"):
+        if name not in ("get_subscription", "execute_code", "get_runtime"):
             raise Refused("Tool not allowlisted")
         result = self.rpc("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
         if result.get("isError"):
@@ -299,13 +299,15 @@ def validate_result(data, mode, nonce, execution, session):
             **{key: p[key] for key in ("steps", "initial_loss", "final_loss", "checkpoint_roundtrip", "seconds")}}
 
 
-def run(api, mcp, mode, confirmed):
+def run(api, mcp, mode, confirmed, *, task=None):
     if mode not in ("check", "cpu", "t4"):
         raise Refused("Unknown mode")
     if mode != "check" and not confirmed:
         raise Refused("Owner must confirm no paid plan, units or project billing")
     report = preflight(api, mcp, mode)
     if mode == "check":
+        if task is not None:
+            raise Refused("Check mode cannot execute a task")
         return report
     # Fresh unpredictable name prevents collisions with an existing user VM.
     name = "runtimes/voxbridge-smoke-" + uuid.uuid4().hex
@@ -321,11 +323,14 @@ def run(api, mcp, mode, confirmed):
         current = api.get(name)
         if current.get("name") != name or current.get("runtimeSpec") != SPEC[mode]:
             raise Refused("Unexpected runtime specification")
-        nonce, execution = uuid.uuid4().hex, str(uuid.uuid4())
-        session = name + "/sessions/voxbridge-smoke"
-        data = mcp.tool("execute_code", {"session": session, "executionId": execution,
-                                         "code": smoke_code(mode, nonce)}, timeout=90)
-        report["smoke"] = validate_result(data, mode, nonce, execution, session)
+        if task is not None:
+            report["task"] = task(mcp, name, mode)
+        else:
+            nonce, execution = uuid.uuid4().hex, str(uuid.uuid4())
+            session = name + "/sessions/voxbridge-smoke"
+            data = mcp.tool("execute_code", {"session": session, "executionId": execution,
+                                             "code": smoke_code(mode, nonce)}, timeout=90)
+            report["smoke"] = validate_result(data, mode, nonce, execution, session)
     finally:
         if attempted:
             # A rejected/ambiguous create may still allocate. Only delete the exact
@@ -388,3 +393,4 @@ if __name__ == "__main__":
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     raise SystemExit(main())
+

@@ -97,9 +97,17 @@ def training_run(args):
     from local_streaming_asr import tree_hash
     data = json.loads((args.data / "data-report.json").read_text())
     manifests = args.data / "manifests"
-    full = read_jsonl(manifests / "train-full.jsonl")
+    # Private remote jobs receive one verified train/dev-only stage, not
+    # the full source corpus or held-out test. Existing notebooks keep the
+    # original nested-prefix validation.
+    portable = getattr(args, "portable_stage", None)
+    full_stage = portable or "full"
+    if portable and (args.stages != [portable] or set(data["stages"]) != {portable}
+                     or set(data["splits"]) != {"dev"} or data.get("continual")):
+        raise ValueError("Portable training requires exactly one verified train/dev stage")
+    full = read_jsonl(manifests / f"train-{full_stage}.jsonl")
     dev = read_jsonl(manifests / "dev.jsonl")
-    if stage_fingerprint(full) != data["stages"]["full"]["sha256"]:
+    if stage_fingerprint(full) != data["stages"][full_stage]["sha256"]:
         raise ValueError("Full training manifest fingerprint changed")
     if stage_fingerprint(dev) != data["splits"]["dev"]["sha256"]:
         raise ValueError("Dev manifest fingerprint changed")
@@ -203,6 +211,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-steps", type=int, default=5000)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--eval-every", type=int, default=100)
+    parser.add_argument("--portable-stage", choices=("1h","4h","8h","full"), help="Verified single-stage train/dev-only input")
     parser.add_argument("--revision", help="Optional explicit immutable Hugging Face model revision")
     parser.add_argument("--device", choices=("cuda","cpu"), default="cuda")
     args = parser.parse_args()
@@ -210,3 +219,4 @@ if __name__ == "__main__":
             1 <= args.max_steps <= 20000 and 1 <= args.epochs <= 10 and args.eval_every >= 1):
         parser.error("Unsafe or invalid training limits")
     training_run(args)
+

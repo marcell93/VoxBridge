@@ -1,0 +1,144 @@
+name: Colab private remote training (manual research)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/colab_*.py'
+      - 'scripts/train_rioplatense.py'
+      - 'tests/test_colab*.py'
+      - '.github/workflows/colab-remote-training.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Explicit experimental phase (one per run)
+        type: choice
+        options: [transfer, storage, publish-input, train, evaluate]
+        default: transfer
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: voxbridge-colab-runtime
+  cancel-in-progress: false
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install httpx numpy
+      - run: python -m unittest discover -s tests -p 'test_colab*.py' -v
+  phase:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+       contains(fromJSON('["colab-transfer-smoke","colab-remote-storage","colab-remote-bootstrap","colab-remote-train","colab-remote-evaluate"]'), github.event.label.name) &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'research/local-translation-models') ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    env:
+      MODE: ${{ inputs.mode || (github.event.label.name == 'colab-remote-storage' && 'storage') || (github.event.label.name == 'colab-remote-bootstrap' && 'publish-input') || (github.event.label.name == 'colab-remote-train' && 'train') || (github.event.label.name == 'colab-remote-evaluate' && 'evaluate') || 'transfer' }}
+      MODEL: ${{ vars.COLAB_REMOTE_MODEL || 'scratch' }}
+      STAGE: ${{ vars.COLAB_REMOTE_STAGE || '1h' }}
+      CAMPAIGN: ${{ vars.COLAB_REMOTE_CAMPAIGN || 'rioplatense-v2' }}
+      SEQUENCE: ${{ vars.COLAB_REMOTE_SEQUENCE || '1' }}
+      DEVICE: ${{ vars.COLAB_REMOTE_DEVICE || 'cpu' }}
+      REVISION: ${{ vars.COLAB_REMOTE_REVISION }}
+      SITES: ${{ vars.COLAB_REMOTE_SITES || 'encoder' }}
+      RANK: ${{ vars.COLAB_REMOTE_RANK || '4' }}
+      BATCH: ${{ vars.COLAB_REMOTE_BATCH || '8' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install controller dependencies
+        run: python -m pip install numpy httpx google-api-python-client google-auth
+      - name: Synthetic CPU transport test (no persistent data)
+        if: env.MODE == 'transfer'
+        env:
+          COLAB_EXEC_OAUTH_JSON: ${{ secrets.COLAB_EXEC_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+        run: python scripts/colab_remote_training.py --mode transfer
+      - name: Test scoped private Drive storage
+        if: env.MODE == 'storage'
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: python scripts/colab_remote_training.py --mode storage
+      - name: Prepare original train/dev-only data (owner opt-in, no Colab runtime)
+        if: env.MODE == 'publish-input'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MDC_API_KEY: ${{ secrets.MDC_API_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MDC_API_KEY"
+          case "$STAGE" in 1h|4h|8h|full) ;; *) exit 1;; esac
+          sudo apt-get update -qq && sudo apt-get install -y -qq libsndfile1 ffmpeg
+          python -m pip install scipy soundfile datacollective
+          mkdir -p "$RUNNER_TEMP/voxbridge-original"
+          curl --fail --silent --show-error --location --max-time 300 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/17492364385/zip" \
+            -o "$RUNNER_TEMP/voxbridge-original/streaming-1000-corpus.zip"
+          PYTHONPATH=scripts python - <<'PY'
+          from pathlib import Path
+          import os
+          from datacollective import download_dataset
+          from rioplatense_drive import verified_copy,CV_SHA256
+          root=Path(os.environ["RUNNER_TEMP"])/"voxbridge-original"
+          downloaded=Path(download_dataset("cmr468dhn00lvmm07a22jwgh5",download_directory=str(root)))
+          verified_copy(downloaded,root/"rioplatense.tar.gz",CV_SHA256)
+          PY
+          python scripts/kaggle_rioplatense_data.py --owner "${GITHUB_REPOSITORY_OWNER,,}" --stage "$STAGE" \
+            --cv "$RUNNER_TEMP/voxbridge-original/rioplatense.tar.gz" \
+            --benchmark "$RUNNER_TEMP/voxbridge-original/streaming-1000-corpus.zip" \
+            --output "$RUNNER_TEMP/voxbridge-portable"
+      - name: Verify and persist only prepared train/dev input
+        if: env.MODE == 'publish-input'
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: python scripts/colab_remote_training.py --mode publish-input --stage "$STAGE" --input-dir "$RUNNER_TEMP/voxbridge-portable"
+      - name: One bounded real training execution
+        if: env.MODE == 'train'
+        env:
+          COLAB_EXEC_OAUTH_JSON: ${{ secrets.COLAB_EXEC_OAUTH_JSON }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_T4_VALIDATED: ${{ vars.COLAB_T4_VALIDATED }}
+        run: |
+          python scripts/colab_remote_training.py --mode train --model "$MODEL" --stage "$STAGE" \
+            --campaign "$CAMPAIGN" --sequence "$SEQUENCE" --device "$DEVICE" --commit "$(git rev-parse HEAD)" \
+            --revision "$REVISION" --sites "$SITES" --rank "$RANK" --batch "$BATCH"
+      - name: Install CPU evaluation dependencies
+        if: env.MODE == 'evaluate'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          if [[ "$MODEL" == scratch ]]; then
+            python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          else
+            python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+            git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+            git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+          fi
+      - name: Matched CPU validation (aggregate reports only)
+        if: env.MODE == 'evaluate'
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          python scripts/colab_remote_training.py --mode evaluate --model "$MODEL" --stage "$STAGE" \
+            --campaign "$CAMPAIGN" --sequence "$SEQUENCE" --commit "$(git rev-parse HEAD)" \
+            --upstream "$RUNNER_TEMP/moonshine"
