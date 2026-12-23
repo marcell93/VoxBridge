@@ -60,6 +60,8 @@ class TestTransfer(unittest.TestCase):
         self.mcp.tool.return_value["connectionInfo"]["url"]="https://runtime.us-east1-0.prod.colab.dev"
         fs=RuntimeFiles(self.mcp,"runtimes/owned",request=self.request)
         self.assertEqual(fs.base,"https://runtime.us-east1-0.prod.colab.dev")
+        self.mcp.tool.return_value["connectionInfo"]["url"]="https://runtime.prod.r.colab.dev"
+        self.assertEqual(RuntimeFiles(self.mcp,"runtimes/owned",request=self.request).base,"https://runtime.prod.r.colab.dev")
 
     def test_untrusted_origin_path(self):
         for url in ("https://google.com.evil.example","https://prod.colab.dev.evil.example","http://google.com","https://user@google.com","https://google.com/?x=1"):
