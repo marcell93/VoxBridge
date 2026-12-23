@@ -14,6 +14,54 @@ from prepare_rioplatense import prepare_cv, write_wav, round_robin, prefix_budge
 from train_rioplatense import exact_dev_hours, stage_fingerprint, read_jsonl, training_budget
 from evaluate_rioplatense import select_dev, cv_clips
 from reassemble_rioplatense_benchmark import NAME, reassemble
+from rioplatense_free import plan_stages, comparison
+
+
+class FreePlanTests(unittest.TestCase):
+    def test_budget_uses_only_missing_arms(self):
+        data = {"stages": {name: {"clips": n} for name, n in
+                            (("1h", 651), ("4h", 2609), ("8h", 5244), ("full", 9903))}}
+        pilot = {"1h": {"elapsed_seconds": 130, "summary": {"steps_run": 326}}}
+        self.assertEqual([x["stage"] for x in plan_stages(data, {}, 180, 4, 5000)], ["1h"])
+        self.assertEqual([x["stage"] for x in plan_stages(data, pilot, 180, 4, 5000)], ["4h","8h","full"])
+        self.assertEqual(plan_stages(data, pilot, 5, 4, 5000), [])
+        self.assertEqual([x["stage"] for x in plan_stages(data, pilot, 32, 4, 5000)], ["4h"])
+
+    def test_promotion_gate_rejects_latency_and_critical_regression(self):
+        def rep(wer, p95, rtf, critical=0, n=266):
+            return {"samples_sha256":"same", "threads":2, "paced":False, "summary":{
+                "n":n,"nonempty":n,"errors":0,"reference_words":2652,
+                "wer_pct":wer,"critical_lexical_mismatches":critical,
+                "first_final_after_clip_ms":{"n":n, "p95_ms":p95},"rtf_p95":rtf}}
+        baseline = rep(7.09, 683.419, .696)
+        pilot = rep(6.86, 1180.782, .859, 1)
+        result = comparison(baseline, pilot)
+        self.assertFalse(result["eligible_for_further_testing"])
+        self.assertIn("first-final-p95-regression", result["reasons"])
+        self.assertIn("rtf-p95-regression", result["reasons"])
+        self.assertIn("critical-words-regression", result["reasons"])
+        self.assertTrue(comparison(baseline, rep(6.5, 680, .69))["eligible_for_further_testing"])
+        self.assertFalse(comparison(baseline, rep(7.0, 680, .69))["eligible_for_further_testing"])
+        with self.assertRaisesRegex(ValueError, "not matched"):
+            comparison(baseline, dict(pilot, samples_sha256="changed"))
+
+    def test_free_notebook_preserves_cpu_path(self):
+        p = Path(__file__).resolve().parents[1]/"notebooks/voxbridge_rioplatense_free.ipynb"
+        notebook = json.loads(p.read_text())
+        try:
+            import nbformat
+        except ImportError:
+            pass # Lightweight local checks; CI installs nbformat.
+        else:
+            nbformat.validate(nbformat.read(p, as_version=4))
+        for cell in notebook["cells"]:
+            if cell["cell_type"] == "code":
+                ast.parse("".join(cell["source"]))
+                self.assertEqual(cell["outputs"], [])
+        source = "".join(notebook["cells"][1]["source"])
+        self.assertIn('if MODE == "train":\n    run("nvidia-smi")', source)
+        self.assertIn('if MODE == "train":\n    run(sys.executable,"-c","import torch;', source)
+        self.assertIn('MODE', "".join(notebook["cells"][5]["source"]))
 
 
 class ArchiveTests(unittest.TestCase):

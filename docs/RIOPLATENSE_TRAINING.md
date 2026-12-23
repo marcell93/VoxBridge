@@ -134,3 +134,83 @@ The original 1,000-clip ZIP from artifact 17492364385 is 182,092,582 bytes;
 SHA-256: `2892425859b029ad76ff66be401b95f838692a124c8f2a233ecc7e9b8783b36d`.
 The notebook verifies that exact archive whether supplied intact or reconstructed
 from parts. Do not replace it with a newly generated corpus.
+
+## Free Colab companion (GPU training, CPU evaluation)
+
+[Open free-plan notebook](https://colab.research.google.com/github/marcell93/VoxBridge/blob/research/local-translation-models/notebooks/voxbridge_rioplatense_free.ipynb).
+
+Do not run two notebooks on the same experiment simultaneously. The companion
+is separate from the original notebook and preserves its completed arms. It
+does not install a keep-alive, create accounts, bypass Colab quotas, or assume
+a guaranteed GPU lifetime.
+
+- `MODE=plan` on CPU: estimate the next missing arms using measured training
+  time and a conservative 2x multiplier. The first run without measurements
+  schedules only the smallest missing arm. Five minutes of overhead is reserved.
+- `MODE=train` with GPU: run the budget-fitting missing arms in one call, reuse
+  the pinned base and write verified completed checkpoints. No CPU export or
+  replay in this phase. A hard disconnect inside an arm still loses its
+  optimizer progress: the upstream implementation does not expose exact
+  mid-arm resume. Completed arms remain immutable.
+- `MODE=evaluate` with CPU: compare the same dev recordings, same thread count,
+  baseline and candidates **in the same process/runtime**. Copy the verified
+  runtime exports to temporary local disk. Preserve each completed pair in a
+  unique session; a later session remeasures its own baseline before scoring
+  any new candidate. `REMEASURE=True` explicitly requests fresh measurements.
+  A user-selected duration governs whether additional work is started, not
+  killing a running training/export/score operation. Actual durations vary.
+- The accuracy-only original notebook remains available. The new experimental
+  screen requires at least 0.2 percentage-point WER gain, no new critical
+  lexical mismatches, no lost transcriptions or errors, no more than 10%
+  relative p95 RTF regression (also RTF <= 1), and p95 final latency within
+  10% plus 50 ms of the paired baseline. The thresholds are tunable research
+  policy, not deployment certification. Separate native paced tests and the
+  user's Windows CPU remain necessary.
+- Compare dev only. Do not repeatedly select against the sealed test set.
+  `free-eval/session-*/summary.json` contains aggregate metrics and
+  `pair-*.json` contains model identities; the full score files may contain
+  utterance/transcript details and must remain private.
+- For future continuous data ingestion, use rights-cleared audio with consent
+  and independently validated labels. Keep source and speaker-disjoint
+  validation/test sets, deduplicate PCM/text, maintain an approved replay pool,
+  and version each dataset. Do not automatically train on repeated video
+  subtitles as if they were verified ground truth. The companion does not
+  implement or overwrite external notebook edits or YouTube ingestion.
+
+### First real Colab pilot (23 Dec 2026, read from private experiment receipts)
+
+The Common Voice archive was downloaded successfully. The prepared corpus
+contains 9,903 train clips / 15.3168 h, 266 dev clips, and 224 held-out test
+clips. Original reserved benchmark ZIP SHA-256 matches the pinned artifact.
+The Small ES `1h` arm trained 651 clips (1.001 h), rank 8 LoRA encoder+decoder,
+326 steps; dev loss fell from 0.20783 to 0.18540. Exact same 266 dev recordings
+(2,652 reference words) scored:
+
+| Metric | Baseline | 1h adapted |
+|---|---:|---:|
+| WER | 7.09% | 6.86% |
+| Word edits | 188 | 182 |
+| Nonempty | 266/266 | 266/266 |
+| First-final p95, unpaced replay | 683.419 ms | 1180.782 ms |
+| RTF p95 | 0.696 | 0.859 |
+| Critical number/negation mismatches | 0 | 1 |
+
+Relative latency/RTF increased in this initial run. It is not enough evidence
+to promote the adapted model, and even the small WER reduction needs
+confirmation on independent held-out conversations. These are two original
+Colab dev reports; their machine metadata is not proof of a truly paired
+latency session. The new free-plan companion will run paired comparisons
+before any candidate recommendation. No held-out test or Windows end-to-end
+metrics are claimed.
+
+### Shipping a tested model
+
+There is **no automatic model push** from Colab. Retain trainer checkpoints and
+complete native `ort/` exports in Drive, with hash receipts. After validation,
+publish only the approved aggregate report and a model manifest in a PR; after
+manual approval, deliver a versioned full native export through a suitable
+model release/artifact store (respecting the base model and training-data
+license). Pin the exact version and checksum in VoxBridge and keep the
+previous validated model as a rollback. Never commit API keys, private
+transcripts, dataset clips, partial adapters or every checkpoint. No runtime
+default or weights were changed by this companion.
