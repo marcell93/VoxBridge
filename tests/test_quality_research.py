@@ -97,6 +97,54 @@ class QualityTests(unittest.TestCase):
         self.assertIsNone(q.stop_reason(improved,48))
         self.assertEqual(q.stop_reason([{"epoch":4,"dev":metrics(4.)}],48),"dev-target-review")
 
+    def test_fixed_horizon_and_public_metrics_whitelist(self):
+        a=SimpleNamespace(recipe=v3.RECIPE,target_epochs=48,start_epoch=16,stage="1h")
+        plateau=[{"epoch":e,"dev":metrics()} for e in (4,8,12,16)]
+        self.assertEqual(campaign.campaign_stop_reason(a,plateau),"dev-plateau-review")
+        a.fixed_horizon=True
+        self.assertIsNone(campaign.campaign_stop_reason(a,plateau))
+        self.assertEqual(campaign.campaign_stop_reason(a,[{"epoch":48,"dev":metrics()}]),"epoch-budget")
+        self.assertEqual(campaign.campaign_stop_reason(a,[{"epoch":20,"dev":metrics(4.)}]),"dev-target-review")
+        m={**metrics(92.),"compute_ms":{"p95_ms":21.5},"final_within_700ms":10,
+            "transcript":"private","identity":"private"}
+        rows=plateau+[{"epoch":20,"dev":m,"training_seconds":8.,"private":"private"}]
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            a.metrics_output=Path(d)/"report.json"
+            campaign.write_public_metrics(a,rows,{"clips":651,"audio_hours":1.01,"private":"private"},
+                                          time.monotonic(),8.,"in-progress")
+            result=json.loads(a.metrics_output.read_text())
+            self.assertEqual([b["epoch"] for b in result["blocks"]],[20])
+            self.assertEqual(result["blocks"][0]["p95_compute_ms"],21.5)
+            self.assertTrue(result["blocks"][0]["research_eligible"])
+            self.assertNotIn("transcript",a.metrics_output.read_text())
+            self.assertNotIn('"private"',a.metrics_output.read_text())
+            self.assertTrue(result["not_a_deployment_approval"])
+
+    def test_comparison_reference_dev_fail_closed(self):
+        class Store:
+            def get(self,name,path):
+                self.name=name
+                path.write_bytes(b"mock")
+        a=SimpleNamespace(compare_dev_campaign="reference",compare_dev_epoch=16)
+        cfg={"dev_sha256":"a","recipe":v3.RECIPE,"recipe_sha256":"b",
+             "acoustic_code_sha256":"c","hidden":128,"batch":16,"lr":v3.LR}
+        def extract(src,dest,**kw):
+            dest.mkdir()
+            (dest/"training.pt").write_bytes(b"test")
+            receipt={"settings":{**cfg,"campaign":"reference"},"epoch":16,
+                     "not_a_deployment_approval":True,
+                     "checkpoint_sha256":campaign.digest(dest/"training.pt")}
+            (dest/"summary.json").write_text(json.dumps(receipt))
+        with tempfile.TemporaryDirectory() as d,patch.object(campaign,"safe_extract",side_effect=extract):
+            st=Store()
+            root=Path(d)
+            campaign.verify_reference_dev(st,root,a,cfg)
+            self.assertEqual(st.name,"quality-reference-016.zip")
+            other=root/"other";other.mkdir()
+            with self.assertRaises(ValueError):
+                campaign.verify_reference_dev(st,other,a,{**cfg,"dev_sha256":"different"})
+
     def test_compact_exact_round_two_kernel(self):
         weights=f.initial(q.RECIPE)
         parent=f.transport_roundtrip(weights)

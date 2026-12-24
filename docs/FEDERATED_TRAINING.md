@@ -304,3 +304,52 @@ research gate. Owner labels `quality-pilot-v3`, `quality-resume-v3` and
 The federated run is gated on the exact recipe/data fingerprint and a
 qualifying real serial pilot. There is no promotion solely because
 training loss decreases.
+
+### Alignment-v3 real serial pilot (2026-12-24)
+
+[Actions run 51514536620](https://github.com/marcell93/VoxBridge/actions/runs/51514536620)
+completed the 16-epoch 1h pilot (651 training clips, 266 development clips).
+Effective training took 118.28 s; the measured session took 147.23 s.
+Each checkpoint was read back from private storage.
+
+| Epoch | Dev WER | Nonempty outputs | p95 compute |
+| ---: | ---: | ---: | ---: |
+| 4 | 100% | 0/266 | 20.945 ms |
+| 8 | 99.92% | 266/266 | 20.920 ms |
+| 12 | 99.92% | 266/266 | 21.529 ms |
+| 16 | 99.74% | 266/266 | 21.241 ms |
+
+Coverage recovered, but WER remains unacceptable. No checkpoint meets
+the 95% WER research gate, much less the 5% objective.
+
+### Controlled 48-epoch comparison
+
+The owner-only `quality-compare-48` PR label triggers two independent
+GitHub-hosted CPU workers in parallel, after the quality tests pass:
+
+| Arm | Starting point | Target | Session budget |
+| --- | --- | ---: | ---: |
+| Common Voice 1h | Verified v3 epoch 16, including optimizer state | 48 epochs | 20 min |
+| Common Voice 4h | Same v3 deterministic initialization, new campaign | 48 epochs | 60 min |
+
+The 4h input was prepared and read back privately in
+[run 51514537921](https://github.com/marcell93/VoxBridge/actions/runs/51514537921).
+Both experiments verify the dev identity against the 1h epoch-16 receipt
+before training. The 4h arm starts at epoch zero so the final comparison
+isolates training-data size at equal epochs; it is not a warm-start
+continuation on the larger corpus. Only this explicitly selected
+comparison ignores the plateau stopping criterion. Accuracy target,
+invalid data/metrics, free-only confirmations and resource limits
+continue to apply. Separate campaign names and concurrency locks protect
+each immutable optimizer checkpoint. Every four epochs, score the same
+dev clips and verify the private checkpoint before recording metrics.
+
+The workflow report posts aggregate per-block WER, output coverage,
+critical lexical mismatches, finalization within 700 ms, compute p95
+and session timing directly to this PR. It also reports incomplete or
+missing results rather than declaring a success. Neither the private
+corpus nor weights, transcripts, private identifiers or storage receipts
+are published. No paid inference or GPU services are used. This is a
+controlled training-data/epoch experiment, not a distributed weight
+merge or an end-to-end conversational-latency test. Do not promote a
+model before independent held-out and device-level evaluation.

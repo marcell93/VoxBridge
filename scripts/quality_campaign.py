@@ -1,6 +1,6 @@
 """Bounded CPU quality campaign with immutable private optimizer checkpoints.
 
-No test set, paid API, public artifacts or raw transcripts in logs. Every
+No test set, paid API, model artifacts or raw transcripts in logs. Every
 completed block is evaluated on the same dev set and verified in private Drive.
 """
 from __future__ import annotations
@@ -51,6 +51,67 @@ def settings(args,identity):
             "hidden":fed.HIDDEN,"batch":fed.BATCH,"lr":q.LR}
 
 
+def campaign_stop_reason(args,history):
+    reason=recipe_for(args).stop_reason(history,args.target_epochs)
+    # The explicit controlled comparison keeps training despite a plateau.
+    # It still stops on the accuracy target, resource limits or invalid scores.
+    if reason=="dev-plateau-review" and getattr(args,"fixed_horizon",False):
+        return None
+    return reason
+
+
+def verify_reference_dev(store,root,args,config):
+    reference=getattr(args,"compare_dev_campaign",None)
+    if not reference:
+        return
+    archive=root/"dev-reference.zip"
+    store.get(checkpoint_name(reference,args.compare_dev_epoch),archive)
+    folder=root/"dev-reference"
+    safe_extract(archive,folder,limit=CHECKPOINT_LIMIT)
+    if {p.name for p in folder.iterdir()}!={"summary.json","training.pt"}:
+        raise ValueError("Unexpected reference contents")
+    receipt=json.loads((folder/"summary.json").read_text())
+    reference_config=receipt["settings"]
+    if (receipt["epoch"]!=args.compare_dev_epoch or reference_config["campaign"]!=reference
+        or receipt["not_a_deployment_approval"] is not True
+        or receipt["checkpoint_sha256"]!=digest(folder/"training.pt")
+        or any(reference_config[key]!=config[key] for key in
+               ("dev_sha256","recipe","recipe_sha256","acoustic_code_sha256","hidden","batch","lr"))):
+        raise ValueError("Comparison reference identity mismatch")
+
+
+def public_metrics(args,history,counts,started,train_seconds,reason):
+    # Explicit aggregate whitelist. Never export settings, checkpoint paths,
+    # fingerprints, clips, transcripts, weights or authentication data.
+    blocks=[]
+    q=recipe_for(args)
+    for row in history:
+        if row["epoch"]<=args.start_epoch:
+            continue
+        m=row["dev"]
+        blocks.append({"epoch":row["epoch"],"wer_pct":m["wer_pct"],
+            "nonempty":m["nonempty"],"n":m["n"],
+            "p95_compute_ms":m["compute_ms"]["p95_ms"],
+            "critical_lexical_mismatches":m["critical_lexical_mismatches"],
+            "final_within_700ms":m["final_within_700ms"],
+            "training_seconds":round(row["training_seconds"],3),
+            "research_eligible":q.research_eligible(m)})
+    return {"schema":1,"stage":args.stage,"start_epoch":args.start_epoch,
+            "target_epochs":args.target_epochs,"train_clips":counts["clips"],
+            "audio_hours":counts["audio_hours"],"blocks":blocks,
+            "train_seconds":round(train_seconds,3),"wall_seconds":round(time.monotonic()-started,3),
+            "reason":reason,"private_readback":True,"not_a_deployment_approval":True}
+
+
+def write_public_metrics(args,history,counts,started,train_seconds,reason):
+    path=getattr(args,"metrics_output",None)
+    if path is not None:
+        temp=path.with_suffix(".tmp")
+        temp.write_text(json.dumps(public_metrics(args,history,counts,started,train_seconds,reason),
+                                    sort_keys=True,allow_nan=False))
+        temp.replace(path)
+
+
 def load_previous(store,root,args,model,opt,config):
     q=recipe_for(args)
     if args.start_epoch==0:
@@ -70,7 +131,7 @@ def load_previous(store,root,args,model,opt,config):
         raise ValueError("Checkpoint progress mismatch")
     if any(not q.metrics_valid(row["dev"]) for row in state["history"]):
         raise ValueError("Invalid dev history")
-    if q.stop_reason(state["history"],args.target_epochs):
+    if campaign_stop_reason(args,state["history"]):
         raise Refused("Prior quality research stopping condition reached")
     return state["losses"],state["history"],state["best"]
 
@@ -115,6 +176,7 @@ def run(store,args,root):
     identity=restore_input(root/"input",root/"data",args.stage)
     verified_rows(root/"data",args.stage)
     config=settings(args,identity)
+    verify_reference_dev(store,root,args,config)
     configure_cpu(fed.THREADS)
     torch.set_num_threads(fed.THREADS)
     model=fed.model_for(q.initialize(fed.initial()))
@@ -127,7 +189,8 @@ def run(store,args,root):
     folder=root/"attempt"
     folder.mkdir()
     (folder/"config.json").write_text(json.dumps({"settings":config,"start":args.start_epoch,
-       "target":args.target_epochs,"commit":args.commit,"budget_minutes":args.budget_minutes}))
+       "target":args.target_epochs,"commit":args.commit,"budget_minutes":args.budget_minutes,
+       "fixed_horizon":getattr(args,"fixed_horizon",False)}))
     make_zip(folder,root/"attempt.zip")
     store.put(attempt,root/"attempt.zip")
     # Measure budget from actual training start; setup/evaluation/transfer
@@ -167,7 +230,8 @@ def run(store,args,root):
             print("VOXBRIDGE_QUALITY_BLOCK:"+json.dumps({"epoch":epoch,"dev":metrics,
                     "train_seconds_session":train_seconds,"private_readback":True,
                     "research_eligible":q.research_eligible(metrics)},allow_nan=False),flush=True)
-            reason=q.stop_reason(history,args.target_epochs)
+            reason=campaign_stop_reason(args,history)
+            write_public_metrics(args,history,counts,started,train_seconds,reason or "in-progress")
             if reason:
                 break
     if epoch>last_saved:
@@ -182,9 +246,10 @@ def run(store,args,root):
             best={"epoch":epoch,"dev":metrics,"weights":{k:v.detach().cpu().clone() for k,v in model.state_dict().items()}}
         persist(store,root,args,model,opt,config,epoch,losses,history,best)
         last_saved=epoch
-        reason=q.stop_reason(history,args.target_epochs)
+        reason=campaign_stop_reason(args,history)
     if last_saved==args.start_epoch:
         raise Refused("No complete epoch saved; inspect before further execution")
+    write_public_metrics(args,history,counts,started,train_seconds,reason or "session-budget")
     return {"recipe":q.RECIPE,"stage":args.stage,"start_epoch":args.start_epoch,
             "completed_epochs":last_saved,"train_counts":counts,"train_seconds":train_seconds,
             "wall_seconds":time.monotonic()-started,"dev":history[-1]["dev"],
@@ -216,6 +281,10 @@ def main():
     p.add_argument("--mode",choices=("run","plan"),default="run")
     p.add_argument("--recipe",choices=(q.RECIPE,q3.RECIPE),default=q.RECIPE)
     p.add_argument("--auto-resume",action="store_true")
+    p.add_argument("--fixed-horizon",action="store_true")
+    p.add_argument("--compare-dev-campaign")
+    p.add_argument("--compare-dev-epoch",type=int)
+    p.add_argument("--metrics-output",type=Path)
     p.add_argument("--stage",choices=STAGES,default="1h")
     p.add_argument("--campaign",default="ctc-coverage-v2")
     p.add_argument("--start-epoch",type=int,default=0)
@@ -224,6 +293,8 @@ def main():
     p.add_argument("--budget-minutes",type=int,default=20)
     p.add_argument("--commit",required=True)
     args=p.parse_args()
+    if (args.compare_dev_campaign is None)!=(args.compare_dev_epoch is None):
+        p.error("Both comparison reference arguments are required")
     try:
         store=storage()
         if args.mode=="plan":
