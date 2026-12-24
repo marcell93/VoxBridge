@@ -9,7 +9,7 @@ import json
 import os
 import re
 
-from kaggle_rioplatense_dispatch import command
+from kaggle_rioplatense_dispatch import command, owned_inventory, status
 
 REF = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}/[a-z0-9][a-z0-9_-]{0,127}", re.I)
 
@@ -113,12 +113,48 @@ def probe(owner, target=None, cli=command):
             "no_mutations":True}
 
 
+def federation_preflight(owner, campaign, sequence, cli=command):
+    """Repeat only read checks for the exact planned CPU round; no mutation."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", campaign) or not 1 <= sequence <= 999:
+        raise ValueError("Invalid campaign or sequence")
+    # Compare provider filters without revealing private refs or titles.
+    profile_counts, owner_counts = {}, {}
+    unfiltered = owned_inventory(owner, cli, counts=profile_counts)
+    filtered = owned_inventory(owner, cli, explicit_owner=True, counts=owner_counts)
+    inventory_report = {"profile_complete":unfiltered is not None,
+                        "owner_filtered_complete":filtered is not None,
+                        "owner_filtered_nonempty":bool(filtered),
+                        "profile_row_types":profile_counts,
+                        "owner_filter_row_types":owner_counts}
+    states = []
+    # Missing states must be established by exact status and a complete
+    # inventory, not by the candidate extraction in probe().
+    for slug in ("voxbridge-scratch-rioplatense-1h-a", "voxbridge-scratch-rioplatense-1h-b",
+                 f"voxbridge-fed-{campaign}-{sequence:03}"):
+        try:
+            state = status(f"{owner}/{slug}", cli)
+        except RuntimeError:
+            state = "unverified"
+        states.append(state)
+    data = cli("datasets","status",f"{owner}/voxbridge-rioplatense-1h")
+    ready = not data.returncode and bool(re.search(r"\bready\b",data.stdout,re.I))
+    return {"inventory":inventory_report, "slot_states":states,
+            "dataset_ready":ready, "preflight_ready":all(s=="missing" for s in states) and ready,
+            "no_mutations":True}
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--owner",required=True)
+    p.add_argument("--campaign",default="fedavg-kaggle-v1")
+    p.add_argument("--sequence",type=int,default=1)
     a=p.parse_args()
     if not os.environ.get("KAGGLE_API_TOKEN"):
         raise SystemExit("Missing KAGGLE_API_TOKEN")
     result=probe(a.owner,os.environ.get("KAGGLE_PROBE_NOTEBOOK") or None)
     print("VOXBRIDGE_KAGGLE_ACCESS:"+json.dumps(result))
-    raise SystemExit(0 if result["readable_owned_notebook"] else 1)
+    if result["readable_owned_notebook"]:
+        check = federation_preflight(a.owner, a.campaign, a.sequence)
+        print("VOXBRIDGE_KAGGLE_PREFLIGHT:"+json.dumps(check))
+        raise SystemExit(0 if check["preflight_ready"] else 1)
+    raise SystemExit(1)

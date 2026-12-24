@@ -31,4 +31,6 @@ jobs:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           KAGGLE_PROBE_NOTEBOOK: ${{ secrets.KAGGLE_PROBE_NOTEBOOK }}
           KAGGLE_OWNER: ${{ vars.KAGGLE_OWNER || 'marcellcalero' }}
-        run: python scripts/kaggle_access_probe.py --owner "$KAGGLE_OWNER"
+          CAMPAIGN: ${{ vars.COLAB_FEDERATED_CAMPAIGN || 'fedavg-kaggle-v1' }}
+          SEQUENCE: ${{ vars.COLAB_FEDERATED_SEQUENCE || '1' }}
+        run: python scripts/kaggle_access_probe.py --owner "$KAGGLE_OWNER" --campaign "$CAMPAIGN" --sequence "$SEQUENCE"

@@ -66,31 +66,25 @@ def safe_diagnostic(result):
         print("Kaggle CLI message:", "".join(ch for ch in clean if ch.isprintable())[:300])
 
 
-def absent_from_inventory(ref, cli):
-    """Require complete authenticated owned inventory; 403 is not absence.
-
-    Kaggle CLI 2.2 prints a next-page token before its CSV header. Follow its
-    opaque token without logging it. Validate a readable existing notebook
-    before treating a 403 on an unknown target as a missing notebook.
-    """
-    import csv
+def owned_inventory(owner, cli, *, explicit_owner=False, observed=None, counts=None):
+    """Return a complete verified owned inventory or None; never log handles."""
     page_size = 100
-    owner = ref.split("/", 1)[0]
     seen, tokens = set(), set()
     token = None
     for page in range(1, 21):
         flags = ["--page-token", token] if token else ["-p", page]
-        result = cli("kernels", "list", "--mine", "--csv", "--page-size", page_size, *flags)
+        owner_flags = ["--user", owner] if explicit_owner else []
+        result = cli("kernels", "list", "--mine", "--csv", "--page-size", page_size, *owner_flags, *flags)
         if result.returncode:
             safe_diagnostic(result)
-            return False
+            return None
         lines = result.stdout.strip().splitlines()
         token = None
         if lines and lines[0].startswith("Next Page Token = "):
             token = lines.pop(0).split(" = ", 1)[1].strip()
             if (not token or len(token) > 4096 or any(c.isspace() for c in token)
                     or token in tokens):
-                return False
+                return None
             tokens.add(token)
         output = "\n".join(lines).strip()
         if (re.fullmatch(r"(?i)no (?:kernels|notebooks|results) (?:were )?found\.?", output)
@@ -100,27 +94,50 @@ def absent_from_inventory(ref, cli):
             rows = list(csv.reader(io.StringIO(output)))
             if not rows or not rows[0] or rows[0][0].strip().lower() != "ref":
                 safe_diagnostic(result)
-                return False
-            refs = [re.sub(r"^https://(?:www\.)?kaggle\.com/code/", "", row[0].strip()).rstrip("/")
+                return None
+            refs = [re.sub(r"^https://(?:www\.)?kaggle\.com/code/", "", row[0].strip()).rstrip("/").lower()
                     for row in rows[1:] if row]
-        if (any(not re.fullmatch(re.escape(owner) + r"/[a-z0-9][a-z0-9_-]*", v, re.I) for v in refs)
-                or ref in refs or seen.intersection(refs) or len(set(refs)) != len(refs)):
-            return False
+        valid = {v for v in refs if re.fullmatch(re.escape(owner.lower()) + r"/[a-z0-9][a-z0-9_-]*", v)}
+        if counts is not None:
+            counts["valid_owned"] = counts.get("valid_owned",0)+len(valid)
+            counts["null_ref"] = counts.get("null_ref",0)+sum(v in ("","none","null") for v in refs)
+            counts["other_ref"] = counts.get("other_ref",0)+sum(v not in valid and v not in ("","none","null") and bool(re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+",v)) for v in refs)
+            counts["malformed_ref"] = counts.get("malformed_ref",0)+sum(v not in valid and v not in ("","none","null") and not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+",v) for v in refs)
+        if observed is not None:
+            observed.update(valid)
+        if len(valid) != len(refs) or seen.intersection(refs):
+            return None
         seen.update(refs)
         if token:
             continue
         if len(refs) == page_size:
             continue
-        # If inventory is empty, an authenticated successful list is still
-        # insufficient evidence that the credential has notebook-read access.
-        if not seen:
+        return seen
+    return None
+
+
+def absent_from_inventory(ref, cli):
+    """Require complete authenticated owned inventory; 403 is not absence.
+
+    Both queries use --mine. If the provider returns an ambiguous row for
+    the unfiltered profile, explicitly filter to the authenticated owner.
+    Never skip invalid rows or use a partial inventory; require a readable
+    notebook included in the resulting complete inventory.
+    """
+    owner = ref.split("/", 1)[0]
+    observed = set()
+    seen = owned_inventory(owner, cli, observed=observed)
+    if seen is None:
+        seen = owned_inventory(owner, cli, explicit_owner=True)
+        if seen is None or not observed.issubset(seen):
             return False
-        for existing in sorted(seen)[:5]:
-            check = cli("kernels", "status", existing)
-            match = re.search(r'(?i)has status\s*["\']?(?:KernelWorkerStatus\.)?([a-z_]+)', check.stdout)
-            if not check.returncode and match and match.group(1).lower() in ACTIVE | FAILED | {SUCCESS}:
-                return True
+    if not seen or ref.lower() in seen:
         return False
+    for existing in sorted(seen)[:5]:
+        check = cli("kernels", "status", existing)
+        match = re.search(r'(?i)has status\s*["\']?(?:KernelWorkerStatus\.)?([a-z_]+)', check.stdout)
+        if not check.returncode and match and match.group(1).lower() in ACTIVE | FAILED | {SUCCESS}:
+            return True
     return False
 
 

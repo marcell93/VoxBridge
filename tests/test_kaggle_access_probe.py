@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from kaggle_access_probe import inventory, probe
+from kaggle_access_probe import inventory, probe, federation_preflight
 
 
 class AccessProbeTests(unittest.TestCase):
@@ -30,6 +30,23 @@ class AccessProbeTests(unittest.TestCase):
         self.assertTrue(result['readable_owned_notebook'])
         self.assertNotIn('owner/book',json.dumps(result))
         self.assertTrue(all(c[1] in ('list','status') for c in calls))
+
+    def test_federated_preflight_read_only(self):
+        calls=[]
+        def cli(*a):
+            calls.append(a)
+            if a[:2]==("kernels","list"):
+                return subprocess.CompletedProcess(a,0,"ref,title\nowner/book,Private","")
+            if a[:2]==("kernels","status"):
+                if a[2]=="owner/book":
+                    return subprocess.CompletedProcess(a,0,'owner/book has status "complete"',"")
+                return subprocess.CompletedProcess(a,1,"","403 Forbidden")
+            if a[:2]==("datasets","status"):
+                return subprocess.CompletedProcess(a,0,"ready","")
+            raise AssertionError(a)
+        result=federation_preflight("owner","fedavg-kaggle-v1",1,cli)
+        self.assertTrue(result["preflight_ready"])
+        self.assertTrue(all(a[1] in ("list","status") for a in calls))
 
     def test_permission_failure_not_absence(self):
         def cli(*args):

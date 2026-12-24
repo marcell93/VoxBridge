@@ -135,6 +135,23 @@ class SchedulingTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             status("owner/k",denied)
 
+        def owner_filtered(*a):
+            if a[:2] == ("kernels","status"):
+                if a[2] == "owner/another":
+                    return subprocess.CompletedProcess(a,0,'owner/another has status "complete"',"")
+                return subprocess.CompletedProcess(a,1,"","403 Forbidden")
+            if "--user" in a:
+                self.assertEqual(a[a.index("--user")+1],"owner")
+                return subprocess.CompletedProcess(a,0,"ref,title\nowner/another,Another","")
+            return subprocess.CompletedProcess(a,0,"ref,title\nowner/another,Another\n,Unknown","")
+        self.assertEqual(status("owner/k",owner_filtered),"missing")
+        def inconsistent(*a):
+            if a[:2] == ("kernels","list") and "--user" not in a:
+                return subprocess.CompletedProcess(a,0,"ref,title\nowner/k,Existing\n,Unknown","")
+            return owner_filtered(*a)
+        with self.assertRaises(RuntimeError):
+            status("owner/k",inconsistent)
+
     def test_initial_daily_limit_and_busy(self):
         missing={"a":"missing","b":"missing"}
         self.assertEqual(choose(missing,{},TODAY,allow_initialize=False,max_epochs=60)[1],"needs-explicit-initialization")
