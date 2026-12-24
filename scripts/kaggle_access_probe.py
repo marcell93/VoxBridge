@@ -81,10 +81,23 @@ def probe(owner, target=None, cli=command):
     for fmt, flags in (("csv",["--csv"]),("json",["--format","json"])):
         result=cli("kernels","list","--mine","--page-size",100,"-p",1,*flags)
         refs=inventory(result.stdout,fmt,owner) if result.returncode==0 else None
+        # Read-only diagnostic can check candidate handles found in a successful
+        # response, but never treats the result as complete inventory or absence.
+        # Report only schema markers and counts; no notebook names, IDs or titles.
+        raw = result.stdout if result.returncode == 0 else ""
+        candidates=set(re.findall(r"(?<![a-zA-Z0-9_-])"+re.escape(owner)+r"/[a-zA-Z0-9][a-zA-Z0-9_-]*",raw))
+        lines=raw.splitlines()
+        schema={"pagination_line":any("Next Page Token" in line for line in lines),
+                "ref_header_line":any(line.lower().lstrip("\ufeff ").startswith("ref,") for line in lines),
+                "owner_handle_candidates":len(candidates),
+                "line_shapes":[{"length":len(line),"json":line.lstrip().startswith(("[","{")),
+                                "contains_owner":owner.lower() in line.lower(),
+                                "commas":line.count(",")} for line in lines[:3]]}
         reports.append({"format":fmt,"inventory_verified":refs is not None,
-                        "owned_count":len(refs) if refs is not None else None,**classify(result)})
+                        "owned_count":len(refs) if refs is not None else None,"schema":schema,**classify(result)})
         if refs is not None:
             owned.update(refs)
+        owned.update(candidates)
     refs=sorted(owned)
     if target:
         refs=[target] if target in owned else [target]+refs
