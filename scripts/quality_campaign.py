@@ -21,6 +21,7 @@ from colab_transfer import digest
 from kaggle_rioplatense_data import safe_extract, restore_input, STAGES
 import rioplatense_federated as fed
 import rioplatense_quality as q
+import rioplatense_quality_v3 as q3
 from rioplatense_scratch import score, verified_rows
 from evaluate_rioplatense import cv_clips, configure_cpu
 
@@ -35,7 +36,12 @@ def checkpoint_name(campaign,epoch,kind="quality"):
     return f"{kind}-{campaign}-{epoch:03}.zip"
 
 
+def recipe_for(args):
+    return q3 if getattr(args,"recipe",q.RECIPE)==q3.RECIPE else q
+
+
 def settings(args,identity):
+    q=recipe_for(args)
     # Source revision is recorded in receipts, not the optimizer identity:
     # recipe and exact code hash must stay unchanged for a resume.
     return {"recipe":q.RECIPE,"recipe_sha256":digest(Path(q.__file__)),
@@ -46,6 +52,7 @@ def settings(args,identity):
 
 
 def load_previous(store,root,args,model,opt,config):
+    q=recipe_for(args)
     if args.start_epoch==0:
         return [],[],None
     archive=root/"previous.zip"
@@ -69,6 +76,7 @@ def load_previous(store,root,args,model,opt,config):
 
 
 def persist(store,root,args,model,opt,config,epoch,losses,history,best):
+    q=recipe_for(args)
     folder=root/f"checkpoint-{epoch}"
     folder.mkdir()
     q.save_state(folder/"training.pt",model,opt,config,epoch,losses,history,best)
@@ -86,6 +94,7 @@ def persist(store,root,args,model,opt,config,epoch,losses,history,best):
 
 def run(store,args,root):
     import torch
+    q=recipe_for(args)
     if os.environ.get("COLAB_FREE_CONFIRMED")!="true" or os.environ.get("COLAB_REAL_TRAINING_CONFIRMED")!="true":
         raise Refused("Explicit free-only research confirmations required")
     if (not COMMIT.fullmatch(args.commit) or not 0<=args.start_epoch<args.target_epochs<=MAX_EPOCHS
@@ -195,7 +204,8 @@ def choose_latest(store,campaign,target):
 
 def available_plan(store,args):
     latest=choose_latest(store,args.campaign,args.target_epochs)
-    return {"stage":args.stage,"input_available":bool(store.find(f"input-{args.stage}.zip")),
+    available={s:bool(store.find(f"input-{s}.zip")) for s in STAGES}
+    return {"stage":args.stage,"input_available":available[args.stage],"available_stages":available,
             "latest_checkpoint_epoch":latest,
             "latest_attempt_exists":bool(store.find(checkpoint_name(args.campaign,latest,"quality-attempt"))),
             "target_epochs":args.target_epochs,"budget_minutes":args.budget_minutes,
@@ -204,6 +214,7 @@ def available_plan(store,args):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode",choices=("run","plan"),default="run")
+    p.add_argument("--recipe",choices=(q.RECIPE,q3.RECIPE),default=q.RECIPE)
     p.add_argument("--auto-resume",action="store_true")
     p.add_argument("--stage",choices=STAGES,default="1h")
     p.add_argument("--campaign",default="ctc-coverage-v2")

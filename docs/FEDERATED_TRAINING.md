@@ -256,3 +256,51 @@ short worker segment; hours of training require successive reviewed
 rounds or bounded quality sessions, not a long uninterruptible RPC.
 GPU experiments remain separately opt-in and require their own validation.
 No guarantee of provider quota availability or conversational readiness.
+
+### Data-stage expansion without redundant downloads or GPU launches
+
+The owner-only labels `quality-bootstrap-4h`, `quality-bootstrap-8h`
+and `quality-bootstrap-full` prepare the corresponding original licensed
+Common Voice train/dev stage in private Drive. The workflow checks for an
+existing private stage first and skips the download when already present.
+The 1h stage is not overwritten. Use `quality-plan` to see which stages
+exist. Once a stage is ready, the owner-only labels `kaggle-data-4h`,
+`kaggle-data-8h` and `kaggle-data-full` reuse that verified portable Drive
+input rather than downloading Common Voice a second time. They create only
+an absent private Kaggle dataset, do not update an existing dataset and do
+not start a notebook or GPU. Unknown/denied provider status fails closed.
+The resumed quality campaign defaults to a 48-epoch ceiling when the owner
+has not supplied a different target. The initial pilot remains 16 epochs.
+
+### Coverage-v2 real serial pilot (2026-12-24)
+
+[Actions run 51513517475](https://github.com/marcell93/VoxBridge/actions/runs/51513517475)
+completed 16 epochs on 651 clips (1.00076 hours); effective training was
+96.88 seconds and the session including evaluation and storage was
+129.97 seconds. All four block checkpoints were verified in private storage.
+
+| Epoch | Dev WER | Nonempty outputs | p95 compute |
+| ---: | ---: | ---: | ---: |
+| 4 | 99.92% | 266/266 | 26.19 ms |
+| 8 | 100% | 0/266 | 26.03 ms |
+| 12 | 100% | 0/266 | 25.71 ms |
+| 16 | 100% | 0/266 | 25.99 ms |
+
+The recipe temporarily restored output coverage but did not achieve useful
+recognition; later epochs collapsed. Do not spend further federation compute
+on this result. The preflight now additionally requires WER <= 95%, not
+merely an almost-empty improvement below 100%. The 5% project target is
+unchanged.
+
+A separate `ctc-alignment-v3` hypothesis uses causal 30 ms sampling and a
+transcript-constrained Viterbi CTC path with a persistent nonblank-token
+auxiliary loss. Repeated labels require intervening blanks. The inferred
+alignment is only a training objective; greedy validation/inference never
+uses reference text or forces nonblank predictions. This is a new
+initialization/recipe experiment, not a retry of the failed v2 experiment.
+It retains the 16-epoch bounded pilot and the stricter 95% WER / 95% coverage
+research gate. Owner labels `quality-pilot-v3`, `quality-resume-v3` and
+`colab-federated-alignment` select separate immutable v3 campaigns.
+The federated run is gated on the exact recipe/data fingerprint and a
+qualifying real serial pilot. There is no promotion solely because
+training loss decreases.

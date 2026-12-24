@@ -27,10 +27,11 @@ from kaggle_rioplatense_data import safe_extract, restore_input
 import kaggle_rioplatense_dispatch as kaggle
 import rioplatense_federated as fed
 import rioplatense_quality as quality
+import rioplatense_quality_v3 as quality3
 import colab_runtime_smoke as runtime_api
 from kaggle_rioplatense_data import STAGES
 
-MODULES = ("rioplatense_quality", "rioplatense_federated", "colab_remote_worker", "colab_transfer",
+MODULES = ("rioplatense_quality_v3", "rioplatense_quality", "rioplatense_federated", "colab_remote_worker", "colab_transfer",
            "colab_runtime_smoke", "kaggle_rioplatense_data", "rioplatense_drive",
            "reassemble_rioplatense_benchmark", "local_streaming_asr", "paired_corpus",
            "bench_speech", "evaluate_rioplatense", "train_rioplatense", "rioplatense_scratch")
@@ -139,7 +140,7 @@ def build_kernel(kernel, config, ref, dataset, parent):
         if fed.fingerprint(template) != expected:
             raise ValueError("Round 1 parent is not deterministic initialization")
         checkpoint = None
-    elif recipe==quality.RECIPE:
+    elif recipe!="legacy":
         # Round 2+ uses explicit, exactly representable float16 transport.
         checkpoint=base64.b64encode(fed.transport_bytes(weights)).decode()
     else:
@@ -154,7 +155,7 @@ def build_kernel(kernel, config, ref, dataset, parent):
               "    parent=initial(CONFIG.get('recipe','legacy'))\n"
               "    if PARENT is not None:\n"
               "        payload=base64.b64decode(PARENT)\n"
-              "        compact=CONFIG.get('recipe')=='ctc-coverage-v2'\n"
+              "        compact=CONFIG.get('recipe','legacy')!='legacy'\n"
               "        (root/'parent.npz').write_bytes(payload if compact else zlib.decompress(payload))\n"
               "        parent=(read_transport if compact else read_state)(root/'parent.npz',parent)\n"
               "    if fingerprint(parent)!=CONFIG['parent_sha256']: raise ValueError('Kaggle parent fingerprint mismatch')\n"
@@ -242,16 +243,16 @@ def restore_parent(store, root, args, identity, template):
         raise ValueError("Previous global checkpoint invalid")
     if (cfg.get("recipe","legacy")!=args.recipe or cfg["stage"]!=args.stage
             or cfg["local_epochs"]!=args.epochs
-            or (args.recipe==quality.RECIPE and cfg.get("recipe_sha256")!=digest(Path(quality.__file__)))):
+            or (args.recipe!="legacy" and cfg.get("recipe_sha256")!=digest(Path(fed.quality_recipe(args.recipe).__file__)))):
         raise Refused("Different round recipe; use a reviewed experiment, not a mismatched parent")
     current = prev["dev"]["candidate"]
     if current["errors"] or current["n"] <= 0 or not math_isfinite(current["wer_pct"]):
         raise ValueError("Previous validation not verified")
     if current["wer_pct"] < 5 and current["nonempty"] == current["n"]:
         raise Refused("Dev target reached; review separately")
-    if args.recipe==quality.RECIPE and not prev.get("compact_transport_validated"):
+    if args.recipe!="legacy" and not prev.get("compact_transport_validated"):
         raise Refused("Previous candidate did not validate compact transport")
-    if args.recipe==quality.RECIPE and not quality.research_eligible(current):
+    if args.recipe!="legacy" and (not fed.quality_recipe(args.recipe).research_eligible(current) or current["wer_pct"]>95.):
         raise Refused("Previous round has inadequate coverage or WER; review before further compute")
     if args.sequence > 4:
         # Deliberately require manual research review after four bounded rounds.
@@ -304,13 +305,14 @@ def verify_quality_pilot(store,root,args,identity):
     rec=json.loads((root/"quality-proof/summary.json").read_text())
     settings=rec["settings"]
     if (rec["epoch"]!=args.quality_epoch or settings["campaign"]!=args.quality_campaign
-            or settings["recipe"]!=quality.RECIPE or settings["recipe_sha256"]!=digest(Path(quality.__file__))
+            or settings["recipe"]!=args.recipe or settings["recipe_sha256"]!=digest(Path(fed.quality_recipe(args.recipe).__file__))
             or settings["stage"]!=args.stage or settings["dev_sha256"]!=identity["dev_sha256"]
             or settings["stage_sha256"]!=identity["stage_sha256"]
             or digest(root/"quality-proof/training.pt")!=rec["checkpoint_sha256"]
             or rec["not_a_deployment_approval"] is not True
             or rec["history"][-1]["epoch"]!=args.quality_epoch
-            or not quality.research_eligible(rec["history"][-1]["dev"])):
+            or not quality.research_eligible(rec["history"][-1]["dev"])
+            or rec["history"][-1]["dev"]["wer_pct"]>95.):
         raise Refused("Measured quality pilot has not passed coverage and WER gates")
 
 def run(store, args, root):
@@ -329,7 +331,7 @@ def run(store, args, root):
                       args.recipe,args.stage,args.epochs)
     if original is not None:
         validate_retry_config(store,root,original,config)
-    if args.recipe==quality.RECIPE:
+    if args.recipe!="legacy":
         verify_quality_pilot(store,root,args,identity)
     (root/"config.json").write_text(json.dumps(config, sort_keys=True))
     np.savez(root/"parent.npz", **parent)
@@ -348,7 +350,7 @@ def run(store, args, root):
     before = time.monotonic()
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = []
-        aligned = args.mode=="kaggle" and args.recipe==quality.RECIPE
+        aligned = args.mode=="kaggle" and args.recipe!="legacy"
         if aligned:
             # Queue the slow-starting provider first. Do not start Colab if
             # Kaggle fails/never runs, and do not create replacement notebooks.
@@ -375,7 +377,7 @@ def run(store, args, root):
     dev = fed.evaluate_pair(root/"verified",parent,combined,args.recipe)
     compact_valid=False
     compact_metrics=None
-    if args.recipe==quality.RECIPE:
+    if args.recipe!="legacy":
         compact=fed.transport_roundtrip(combined)
         compact_metrics=fed.evaluate_pair(root/"verified",parent,compact,args.recipe)["candidate"]
         full=dev["candidate"]
@@ -416,7 +418,7 @@ def run(store, args, root):
             "serial_training_seconds":serial_seconds,"serial_dev":control,"dev":dev,
             "recipe":args.recipe,"stage":args.stage,"epochs":args.epochs,
             "compact_transport_validated":compact_valid,
-            "research_eligible":quality.research_eligible(dev["candidate"]),
+            "research_eligible":quality.research_eligible(dev["candidate"]) and dev["candidate"]["wer_pct"]<=95.,
             "private_global_readback":True,"runtime_cleanup":lifecycle["cleanup"],
             "not_a_deployment_approval":True}
 
@@ -428,7 +430,7 @@ def main():
     p.add_argument("--sequence",type=int,default=1)
     p.add_argument("--owner",default="marcellcalero")
     p.add_argument("--commit",required=True)
-    p.add_argument("--recipe",choices=("legacy",quality.RECIPE),default="legacy")
+    p.add_argument("--recipe",choices=("legacy",quality.RECIPE,quality3.RECIPE),default="legacy")
     p.add_argument("--stage",choices=STAGES,default="1h")
     p.add_argument("--epochs",type=int,default=2)
     p.add_argument("--quality-campaign",default="ctc-coverage-v2")

@@ -16,6 +16,7 @@ import zipfile
 
 import numpy as np
 import rioplatense_quality as quality
+import rioplatense_quality_v3 as quality3
 from kaggle_rioplatense_data import STAGES
 
 from kaggle_rioplatense_data import HEX, safe_extract, restore_input
@@ -30,6 +31,16 @@ HIDDEN, BATCH, EPOCHS, LR, THREADS = 128, 16, 2, .001, 2
 STAGE = "1h"
 MAX_UPDATE = 4 * 1024**2
 SHARDS = ("a", "b")
+
+
+def quality_recipe(recipe):
+    if recipe==quality.RECIPE:
+        return quality
+    if recipe==quality3.RECIPE:
+        return quality3
+    if recipe=="legacy":
+        return None
+    raise ValueError("Unknown quality recipe")
 
 
 def split(rows):
@@ -50,9 +61,8 @@ def initial(recipe="legacy"):
     rng = np.random.Generator(np.random.PCG64(SEED))
     weights = {k: rng.uniform(-1/math.sqrt(HIDDEN), 1/math.sqrt(HIDDEN), v.shape).astype("<f4")
                for k, v in sorted(state(make_model(HIDDEN)).items())}
-    if recipe not in ("legacy",quality.RECIPE):
-        raise ValueError("Unknown training recipe")
-    return quality.initialize(weights) if recipe==quality.RECIPE else weights
+    q=quality_recipe(recipe)
+    return q.initialize(weights) if q else weights
 
 
 def check_state(weights, template):
@@ -107,10 +117,11 @@ def average(updates, counts, template):
 def round_settings(recipe="legacy", stage=STAGE, epochs=EPOCHS):
     if recipe=="legacy" and stage==STAGE and epochs==EPOCHS:
         return {}
-    if recipe!=quality.RECIPE or stage not in STAGES or not 1<=epochs<=16:
+    q=quality_recipe(recipe)
+    if q is None or stage not in STAGES or not 1<=epochs<=16:
         raise ValueError("Invalid versioned round recipe")
     return {"recipe":recipe,"stage":stage,"local_epochs":epochs,
-            "recipe_sha256":digest(Path(quality.__file__))}
+            "recipe_sha256":digest(Path(q.__file__))}
 
 
 def plan(data, identity, campaign, round_id, commit, parent, providers,
@@ -141,9 +152,10 @@ def train_arrays(parent, examples, epochs=EPOCHS, batch_size=BATCH, recipe="lega
     model = model_for(parent).train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
     losses = []
+    q=quality_recipe(recipe)
     for epoch in range(1, epochs+1):
-        if recipe==quality.RECIPE:
-            value=quality.train_epoch(model,optimizer,examples,batch_size,epoch_offset+epoch)
+        if q:
+            value=q.train_epoch(model,optimizer,examples,batch_size,epoch_offset+epoch)
             losses.append(value)
             continue
         total, count = 0., 0
@@ -197,7 +209,8 @@ def read_transport(path,template):
 
 
 def preparer(recipe):
-    return quality.prepare_features if recipe==quality.RECIPE else prepare_features
+    q=quality_recipe(recipe)
+    return q.prepare_features if q else prepare_features
 
 def worker(data, identity, config, shard, parent, output):
     validate_plan(data, identity, config, parent)
@@ -255,7 +268,8 @@ def evaluate_pair(data, parent, candidate, recipe="legacy"):
     configure_cpu(THREADS)
     torch.set_num_threads(THREADS)
     clips = list(cv_clips(data/"manifests/dev.jsonl"))
-    engine=quality.QualityEngine if recipe==quality.RECIPE else ScratchEngine
+    q=quality_recipe(recipe)
+    engine=q.QualityEngine if q else ScratchEngine
     result = {k: score(engine(model_for(v)), clips)
               for k, v in (("parent", parent), ("candidate", candidate))}
     if any(r["errors"] or not r["n"] or not math.isfinite(r["wer_pct"]) for r in result.values()):

@@ -37,7 +37,7 @@ jobs:
       cancel-in-progress: false
     if: >-
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-       contains(fromJSON('["colab-transfer-smoke","colab-remote-storage","colab-remote-bootstrap","colab-remote-train","colab-remote-evaluate"]'), github.event.label.name) &&
+       contains(fromJSON('["colab-transfer-smoke","colab-remote-storage","colab-remote-bootstrap","quality-bootstrap-4h","quality-bootstrap-8h","quality-bootstrap-full","colab-remote-train","colab-remote-evaluate"]'), github.event.label.name) &&
        github.event.sender.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.head.ref == 'research/local-translation-models') ||
@@ -46,9 +46,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 115
     env:
-      MODE: ${{ inputs.mode || (github.event.label.name == 'colab-remote-storage' && 'storage') || (github.event.label.name == 'colab-remote-bootstrap' && 'publish-input') || (github.event.label.name == 'colab-remote-train' && 'train') || (github.event.label.name == 'colab-remote-evaluate' && 'evaluate') || 'transfer' }}
+      MODE: ${{ inputs.mode || (github.event.label.name == 'colab-remote-storage' && 'storage') || ((github.event.label.name == 'colab-remote-bootstrap' || startsWith(github.event.label.name, 'quality-bootstrap-')) && 'publish-input') || (github.event.label.name == 'colab-remote-train' && 'train') || (github.event.label.name == 'colab-remote-evaluate' && 'evaluate') || 'transfer' }}
       MODEL: ${{ vars.COLAB_REMOTE_MODEL || 'scratch' }}
-      STAGE: ${{ vars.COLAB_REMOTE_STAGE || '1h' }}
+      STAGE: ${{ (github.event.label.name == 'quality-bootstrap-4h' && '4h') || (github.event.label.name == 'quality-bootstrap-8h' && '8h') || (github.event.label.name == 'quality-bootstrap-full' && 'full') || vars.COLAB_REMOTE_STAGE || '1h' }}
       CAMPAIGN: ${{ vars.COLAB_REMOTE_CAMPAIGN || 'rioplatense-v2' }}
       SEQUENCE: ${{ vars.COLAB_REMOTE_SEQUENCE || '1' }}
       DEVICE: ${{ vars.COLAB_REMOTE_DEVICE || 'cpu' }}
@@ -77,8 +77,27 @@ jobs:
         env:
           COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
         run: python scripts/colab_remote_training.py --mode storage
-      - name: Prepare original train/dev-only data (owner opt-in, no Colab runtime)
+      - name: Read-only private input existence check
+        id: input_check
         if: env.MODE == 'publish-input'
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          PYTHONPATH=scripts python - <<'PYCODE'
+          import os
+          from pathlib import Path
+          from colab_remote_training import storage
+          from kaggle_rioplatense_data import STAGES
+          stage=os.environ["STAGE"]
+          if stage not in STAGES:
+              raise ValueError("Invalid stage")
+          existing=bool(storage().find(f"input-{stage}.zip"))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+              out.write(f"missing={str(not existing).lower()}\n")
+          print("Private stage already present; no download." if existing else "Private stage absent.")
+          PYCODE
+      - name: Prepare original train/dev-only data (owner opt-in, no Colab runtime)
+        if: env.MODE == 'publish-input' && steps.input_check.outputs.missing == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           MDC_API_KEY: ${{ secrets.MDC_API_KEY }}
@@ -107,7 +126,7 @@ jobs:
             --benchmark "$RUNNER_TEMP/voxbridge-original/streaming-1000-corpus.zip" \
             --output "$RUNNER_TEMP/voxbridge-portable"
       - name: Verify and persist only prepared train/dev input
-        if: env.MODE == 'publish-input'
+        if: env.MODE == 'publish-input' && steps.input_check.outputs.missing == 'true'
         env:
           COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
         run: python scripts/colab_remote_training.py --mode publish-input --stage "$STAGE" --input-dir "$RUNNER_TEMP/voxbridge-portable"
@@ -142,3 +161,4 @@ jobs:
           python scripts/colab_remote_training.py --mode evaluate --model "$MODEL" --stage "$STAGE" \
             --campaign "$CAMPAIGN" --sequence "$SEQUENCE" --commit "$(git rev-parse HEAD)" \
             --upstream "$RUNNER_TEMP/moonshine"
+

@@ -5,7 +5,9 @@ on:
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'scripts/rioplatense_quality.py'
+      - 'scripts/rioplatense_quality_v3.py'
       - 'scripts/quality_campaign.py'
+      - 'scripts/kaggle_stage_publish.py'
       - 'scripts/rioplatense_federated.py'
       - 'scripts/colab_federated_round.py'
       - 'tests/test_quality_research.py'
@@ -40,7 +42,7 @@ jobs:
     needs: tests
     if: >-
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-       contains(fromJSON('["quality-pilot","quality-resume","quality-plan"]'), github.event.label.name) &&
+       contains(fromJSON('["quality-pilot","quality-pilot-v3","quality-resume","quality-resume-v3","quality-plan"]'), github.event.label.name) &&
        github.event.sender.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.head.ref == 'research/local-translation-models') ||
@@ -55,10 +57,11 @@ jobs:
     env:
       MODE: ${{ inputs.mode || (github.event.label.name == 'quality-plan' && 'plan') || 'run' }}
       STAGE: ${{ vars.QUALITY_STAGE || '1h' }}
-      CAMPAIGN: ${{ vars.QUALITY_CAMPAIGN || 'ctc-coverage-v2' }}
-      TARGET_EPOCHS: ${{ vars.QUALITY_TARGET_EPOCHS || '16' }}
+      RECIPE: ${{ (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && 'ctc-alignment-v3') || vars.QUALITY_RECIPE || 'ctc-coverage-v2' }}
+      CAMPAIGN: ${{ (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && (vars.QUALITY_V3_CAMPAIGN || 'ctc-alignment-v3')) || vars.QUALITY_CAMPAIGN || 'ctc-coverage-v2' }}
+      TARGET_EPOCHS: ${{ vars.QUALITY_TARGET_EPOCHS || (((github.event.label.name == 'quality-resume' || github.event.label.name == 'quality-resume-v3') || github.event_name == 'schedule') && '48') || '16' }}
       BUDGET_MINUTES: ${{ vars.QUALITY_BUDGET_MINUTES || '20' }}
-      AUTO_RESUME: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.label.name == 'quality-resume' }}
+      AUTO_RESUME: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event.label.name == 'quality-resume' || github.event.label.name == 'quality-resume-v3') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,6 +81,6 @@ jobs:
           set -euo pipefail
           auto=()
           if [[ "$AUTO_RESUME" == "true" ]]; then auto+=(--auto-resume); fi
-          python scripts/quality_campaign.py --mode "$MODE" --stage "$STAGE" --campaign "$CAMPAIGN" \
+          python scripts/quality_campaign.py --mode "$MODE" --recipe "$RECIPE" --stage "$STAGE" --campaign "$CAMPAIGN" \
             --target-epochs "$TARGET_EPOCHS" --budget-minutes "$BUDGET_MINUTES" \
             --commit "$(git rev-parse HEAD)" "${auto[@]}"

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,9 +12,12 @@ import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import torch
 import rioplatense_quality as q
+import rioplatense_quality_v3 as v3
+from rioplatense_scratch import ctc_append
 import rioplatense_federated as f
 import quality_campaign as campaign
 import colab_federated_round as c
+import kaggle_stage_publish as kp
 
 
 def metrics(wer=80., nonempty=10, critical=2):
@@ -136,6 +140,56 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(plan["latest_checkpoint_epoch"],8)
         self.assertTrue(plan["read_only"])
         self.assertTrue(plan["input_available"])
+
+    def test_viterbi_alignment_and_gradient(self):
+        rng=np.random.default_rng(7)
+        path=v3.viterbi_path(rng.normal(size=(20,6)),[2,3,3,4])
+        text,_=ctc_append(path)
+        self.assertEqual(text,ctc_append([2,3,0,3,4])[0])
+        with self.assertRaises(ValueError):
+            v3.viterbi_path(np.zeros((3,6)),[2,2,3])
+        model=f.model_for(f.initial())
+        loss=v3.objective(model,self.examples(),"cpu",3)
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters()))
+        self.assertFalse(v3.research_eligible(metrics(99.92)))
+        self.assertTrue(v3.research_eligible(metrics(94.9)))
+
+    def test_stage_publish_private_and_idempotent(self):
+        calls=[]
+        def cli(*args):
+            calls.append(args)
+            if args[:2]==("datasets","status"):
+                if len(calls)==1:
+                    return subprocess.CompletedProcess([],1,"","404 Not Found")
+                return subprocess.CompletedProcess([],0,"ready","")
+            self.assertEqual(args[:3],("datasets","create","-p"))
+            self.assertFalse("--public" in args)
+            self.assertFalse("version" in args)
+            self.assertEqual(set(p.name for p in args[3].iterdir()),
+                             {kp.ARCHIVE,kp.RECEIPT,"dataset-metadata.json"})
+            return subprocess.CompletedProcess([],0,"created","")
+        class Store:
+            def get(self,name,destination):
+                self.name=name
+                destination.write_bytes(b"mock")
+        def extract(src,dest):
+            dest.mkdir()
+            (dest/kp.ARCHIVE).write_bytes(b"zip")
+            (dest/kp.RECEIPT).write_text("{}")
+        with tempfile.TemporaryDirectory() as d,patch.object(kp,"safe_extract",side_effect=extract),patch.object(kp,"restore_input"):
+            r=kp.publish(Store(),Path(d),"owner","4h",cli)
+            self.assertTrue(r["private_input_ready"])
+            self.assertTrue(r["no_training"])
+            self.assertEqual(len(calls),3)
+        with tempfile.TemporaryDirectory() as d:
+            ready=lambda *a:subprocess.CompletedProcess([],0,"ready","")
+            r=kp.publish(Store(),Path(d),"owner","4h",ready)
+            self.assertTrue(r["already_ready"])
+            denied=lambda *a:subprocess.CompletedProcess([],1,"","403 Forbidden")
+            with self.assertRaises(c.Refused):
+                kp.publish(Store(),Path(d),"owner","4h",denied)
 
     def test_durable_block_and_resume(self):
         class Store:

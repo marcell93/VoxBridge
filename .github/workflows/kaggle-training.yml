@@ -29,7 +29,7 @@ jobs:
     # Secrets never available to fork PRs or ordinary push/test runs.
     if: >-
       (github.event_name == 'pull_request' &&
-       (github.event.label.name == 'kaggle-bootstrap' || github.event.label.name == 'kaggle-next' || github.event.label.name == 'kaggle-inspect') &&
+       (github.event.label.name == 'kaggle-bootstrap' || github.event.label.name == 'kaggle-next' || github.event.label.name == 'kaggle-inspect' || contains(fromJSON('["kaggle-data-4h","kaggle-data-8h","kaggle-data-full"]'), github.event.label.name)) &&
        github.event.sender.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner) ||
@@ -38,7 +38,8 @@ jobs:
     timeout-minutes: 45
     env:
       KAGGLE_OWNER: ${{ vars.KAGGLE_OWNER || 'marcellcalero' }}
-      STAGE: ${{ vars.KAGGLE_STAGE || '1h' }}
+      STAGE: ${{ (github.event.label.name == 'kaggle-data-4h' && '4h') || (github.event.label.name == 'kaggle-data-8h' && '8h') || (github.event.label.name == 'kaggle-data-full' && 'full') || vars.KAGGLE_STAGE || '1h' }}
+      DATA_ONLY: ${{ contains(fromJSON('["kaggle-data-4h","kaggle-data-8h","kaggle-data-full"]'), github.event.label.name) }}
       MAX_EPOCHS: ${{ vars.KAGGLE_MAX_EPOCHS || '60' }}
       BOOTSTRAP: ${{ github.event.label.name == 'kaggle-bootstrap' || inputs.bootstrap == true }}
       INITIALIZE: ${{ github.event.label.name == 'kaggle-bootstrap' || github.event.label.name == 'kaggle-next' || inputs.initialize == true }}
@@ -134,8 +135,16 @@ jobs:
           else:
               raise SystemExit("Dataset not ready; check Kaggle and invoke kaggle-next after it is ready.")
           PY
+      - name: Copy verified private stage from Drive (no training)
+        if: steps.preflight.outputs.ready == 'true' && env.DATA_ONLY == 'true'
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          python scripts/kaggle_stage_publish.py --owner "$KAGGLE_OWNER" --stage "$STAGE"
       - name: Dispatch at most one GPU session
-        if: steps.preflight.outputs.ready == 'true'
+        if: steps.preflight.outputs.ready == 'true' && env.DATA_ONLY != 'true'
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
