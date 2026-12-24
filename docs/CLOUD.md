@@ -1,5 +1,7 @@
 # Recommended hybrid mode (cloud STT / MT, local TTS)
 
+> **Historical research record.** Paid live profiles and legacy paid workflows have been retired. Commands and provider recommendations below describe the historical experiments, not current setup instructions. The current live runtime is local-only; use [LOCAL_CPU.md](LOCAL_CPU.md) and [LOCAL_REFERENCE.md](LOCAL_REFERENCE.md).
+
 The recommended profile for **new** configs is Groq Turbo + cloud MT + local
 TTS, based on the real synthetic A/B results below. `voxbridge init-config`
 now selects hybrid; `--profile local` stays fully offline and

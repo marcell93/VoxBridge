@@ -1,0 +1,119 @@
+name: Local streaming model lab (no paid APIs)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened]
+    paths:
+      - 'scripts/local_streaming_asr.py'
+      - 'scripts/paired_corpus.py'
+      - 'tests/test_local_streaming_asr.py'
+      - '.github/workflows/local-model-lab.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: local-model-lab-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  asr:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - {model: moonshine-tiny, language: es}
+          - {model: moonshine-tiny, language: en}
+          - {model: moonshine-small, language: es}
+          - {model: moonshine-small, language: en}
+          - {model: vosk-small, language: es}
+          - {model: vosk-small, language: en}
+          - {model: zipformer-en, language: en}
+          - {model: tinyasr, language: es}
+          - {model: tinyasr, language: en}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BENCH_DIR: ${{ github.workspace }}/bench-local/local-model-lab
+      MODE: ${{ matrix.model }}
+      LANGUAGE: ${{ matrix.language }}
+      HF_HUB_DISABLE_TELEMETRY: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: streaming-1000-corpus
+          path: ${{ env.BENCH_DIR }}/corpus
+          run-id: 50930235003
+          github-token: ${{ github.token }}
+      - name: Install the selected CPU-only engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install httpx numpy
+          mkdir -p "$BENCH_DIR/models"
+          case "$MODE" in
+            moonshine-*)
+              sudo apt-get update && sudo apt-get install -y libportaudio2
+              python -m pip install "moonshine-voice==0.1.6"
+              ;;
+            vosk-small)
+              python -m pip install "vosk==0.3.45"
+              if [[ "$LANGUAGE" == es ]]; then
+                NAME=vosk-model-small-es-0.42
+              else
+                NAME=vosk-model-small-en-us-0.15
+              fi
+              curl -fL --retry 2 "https://alphacephei.com/vosk/models/$NAME.zip" -o "$BENCH_DIR/models/$NAME.zip"
+              unzip -q "$BENCH_DIR/models/$NAME.zip" -d "$BENCH_DIR/models"
+              echo "MODEL_DIR=$BENCH_DIR/models/$NAME" >> "$GITHUB_ENV"
+              ;;
+            zipformer-en)
+              python -m pip install "sherpa-onnx==1.12.34"
+              NAME=sherpa-onnx-streaming-zipformer-en-20M-2023-02-17
+              curl -fL --retry 2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$NAME.tar.bz2" -o "$BENCH_DIR/models/$NAME.tar.bz2"
+              tar -xjf "$BENCH_DIR/models/$NAME.tar.bz2" -C "$BENCH_DIR/models"
+              echo "MODEL_DIR=$BENCH_DIR/models/$NAME" >> "$GITHUB_ENV"
+              ;;
+            tinyasr)
+              # Benchmark-only optional engine; no GPL dependency in the VoxBridge runtime.
+              python -m pip install --only-binary=:all: "tinyasr==0.2.0"
+              ;;
+            *) exit 2 ;;
+          esac
+      - name: Verify benchmark logic
+        run: python -m unittest discover -s tests -p test_local_streaming_asr.py -v
+      - name: Matched 100 clips per direction, CPU virtual capture clock
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "${MODEL_DIR:-}" ]]; then args+=(--model-dir "$MODEL_DIR"); fi
+          python scripts/local_streaming_asr.py --model "$MODE" --language "$LANGUAGE" \
+            --corpus "$BENCH_DIR/corpus" --output "$BENCH_DIR/asr.json" --threads 2 "${args[@]}"
+      - name: Ten actual paced replays per direction
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "${MODEL_DIR:-}" ]]; then args+=(--model-dir "$MODEL_DIR"); fi
+          python scripts/local_streaming_asr.py --model "$MODE" --language "$LANGUAGE" \
+            --corpus "$BENCH_DIR/corpus" --output "$BENCH_DIR/paced.json" --threads 2 --paced "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-asr-${{ matrix.model }}-${{ matrix.language }}
+          path: |
+            ${{ env.BENCH_DIR }}/asr.json
+            ${{ env.BENCH_DIR }}/paced.json
+          if-no-files-found: warn

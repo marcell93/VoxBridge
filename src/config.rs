@@ -350,7 +350,9 @@ impl Config {
         let path = path.as_ref();
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        Self::parse_toml(&raw)
+        let config = Self::parse_toml(&raw)?;
+        config.validate_local_runtime()?;
+        Ok(config)
     }
 
     /// Parse a TOML string into a validated [`Config`].
@@ -468,6 +470,35 @@ impl Config {
         Ok(())
     }
 
+    /// Production speech must remain local. Historical paid profiles may be
+    /// parsed by benchmark tests, but cannot start a live bridge.
+    pub fn validate_local_runtime(&self) -> Result<()> {
+        self.validate()?;
+        if self.providers.stt == "soniox" || self.providers.translator == "streaming" {
+            bail!("Paid streaming profiles are benchmark-only; generate a local config with init-config --profile local --path voxbridge-local.toml");
+        }
+        if self.providers.stt_api_key.is_some() || self.providers.translator_api_key.is_some() {
+            bail!("Live speech does not accept API keys; paid references are benchmark-only");
+        }
+        for (active, endpoint) in [
+            (self.providers.stt == "http", self.providers.stt_endpoint.as_deref()),
+            (matches!(self.providers.translator.as_str(), "http" | "ollama"), self.providers.translator_endpoint.as_deref()),
+            (matches!(self.providers.tts.as_str(), "http" | "http-stream"), self.providers.tts_endpoint.as_deref()),
+        ] {
+            if !active { continue; }
+            let url = reqwest::Url::parse(endpoint.context("Missing local endpoint")?)
+                .context("Invalid local speech endpoint")?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                || !url.username().is_empty() || url.password().is_some()
+                || matches!(url.port_or_known_default(), Some(8084 | 8085 | 8086))
+            {
+                bail!("Speech services must use local loopback endpoints; ports 8084–8086 are reserved for paid reference gateways");
+            }
+        }
+        Ok(())
+    }
+
     /// Serialize this config as pretty TOML.
     pub fn to_toml_string(&self) -> Result<String> {
         toml::to_string_pretty(self).context("failed to serialize config to TOML")
@@ -508,6 +539,27 @@ mod tests {
         assert!(!cfg.pipeline.partial_transcripts);
         assert!(cfg.features.subtitles);
         assert!(!cfg.audio.mic_passthrough);
+    }
+
+    #[test]
+    fn live_runtime_refuses_paid_profiles_and_remote_endpoints() {
+        for profile in [
+            include_str!("../configs/hybrid-cpu.toml"),
+            include_str!("../configs/streaming-cpu.toml"),
+            include_str!("../configs/streaming-fluid.toml"),
+        ] {
+            assert!(Config::parse_toml(profile).unwrap().validate_local_runtime().is_err());
+        }
+        let local = Config::parse_toml(include_str!("../configs/local-cpu.toml")).unwrap();
+        assert!(local.validate_local_runtime().is_ok());
+        for endpoint in ["https://api.groq.com/v1/audio/transcriptions", "http://127.0.0.1:8084/v1/audio/transcriptions", "http://localhost.evil.com:8080", "http://user:token@localhost:8080"] {
+            let mut invalid = local.clone();
+            invalid.providers.stt_endpoint = Some(endpoint.into());
+            assert!(invalid.validate_local_runtime().is_err());
+        }
+        let mut keyed = local;
+        keyed.providers.stt_api_key = Some("test-only".into());
+        assert!(keyed.validate_local_runtime().is_err());
     }
 
     #[test]

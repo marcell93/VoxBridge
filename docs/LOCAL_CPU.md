@@ -108,3 +108,28 @@ python -m unittest discover -s tests -v
 The HTTP tests exercise real WAV decoding and simulated Whisper segments.
 They can run without model weights. The Rust tests use dummy providers and
 inject queued audio directly into the orchestrator.
+
+## Experimental native Moonshine adapter (Tiny / Small)
+
+The supported live profile remains local. To try a verified experimental
+Spanish native ORT export without a paid provider, stop the existing Whisper
+service on port 8080, then use a dedicated Python environment:
+
+```powershell
+python -m pip install "moonshine-voice==0.1.6" numpy httpx fastapi uvicorn python-multipart
+python scripts/moonshine_http_server.py --size tiny --es-dir "C:\path\to\verified\exports\1h\ort" --threads 2
+```
+
+Use `--size small` with a matching Small export instead. For an unadapted
+baseline, omit `--es-dir`. The English model uses the pretrained English model
+of the selected size unless `--en-dir` explicitly supplies a matching native
+export. Initial model downloads need networking; runtime inference is local.
+Keep local OPUS-MT (8082) and Piper (8081) running with the existing local
+configuration. Use both language voices to test bidirectional calls.
+
+The adapter accepts completed mono PCM16 WAV utterances through the existing
+OpenAI-compatible HTTP contract. Internally it processes Moonshine frames and
+does not persist audio. It **does not stream the live microphone into the ASR
+engine** yet; the Rust local profile still waits for VAD/maximum segment length.
+Do not interpret the offline native ASR benchmark as real speech-to-speech
+latency. Verify on the actual Windows hardware before choosing a model.

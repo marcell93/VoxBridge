@@ -1,0 +1,209 @@
+name: Scratch CTC quality research (private, free CPU)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/rioplatense_quality.py'
+      - 'scripts/rioplatense_quality_v3.py'
+      - 'scripts/quality_campaign.py'
+      - 'scripts/kaggle_stage_publish.py'
+      - 'scripts/rioplatense_federated.py'
+      - 'scripts/colab_federated_round.py'
+      - 'tests/test_quality_research.py'
+      - '.github/workflows/quality-research.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Read-only plan or bounded quality training session
+        type: choice
+        options: [plan, run]
+        default: plan
+  schedule:
+    - cron: '17 7 * * *'
+permissions:
+  contents: read
+jobs:
+  tests:
+    if: github.event_name != 'schedule' || vars.QUALITY_DAILY_TRAIN_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m unittest discover -s tests -p 'test_quality_research.py' -v
+  session:
+    needs: tests
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+       contains(fromJSON('["quality-pilot","quality-pilot-v3","quality-resume","quality-resume-v3","quality-plan"]'), github.event.label.name) &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'research/local-translation-models') ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner) ||
+      (github.event_name == 'schedule' && vars.QUALITY_DAILY_TRAIN_ENABLED == 'true' &&
+       github.event.repository.private == false)
+    concurrency:
+      group: voxbridge-quality-${{ (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && (vars.QUALITY_V3_CAMPAIGN || 'ctc-alignment-v3')) || vars.QUALITY_CAMPAIGN || 'ctc-coverage-v2' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    env:
+      MODE: ${{ inputs.mode || (github.event.label.name == 'quality-plan' && 'plan') || 'run' }}
+      STAGE: ${{ vars.QUALITY_STAGE || '1h' }}
+      RECIPE: ${{ (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && 'ctc-alignment-v3') || vars.QUALITY_RECIPE || 'ctc-coverage-v2' }}
+      CAMPAIGN: ${{ (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && (vars.QUALITY_V3_CAMPAIGN || 'ctc-alignment-v3')) || vars.QUALITY_CAMPAIGN || 'ctc-coverage-v2' }}
+      TARGET_EPOCHS: ${{ vars.QUALITY_TARGET_EPOCHS || (((github.event.label.name == 'quality-resume' || github.event.label.name == 'quality-resume-v3') || github.event_name == 'schedule') && '48') || '16' }}
+      BUDGET_MINUTES: ${{ vars.QUALITY_BUDGET_MINUTES || '20' }}
+      AUTO_RESUME: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event.label.name == 'quality-resume' || github.event.label.name == 'quality-resume-v3') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client google-auth
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Read-only plan or private checkpointed quality training
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+        run: |
+          set -euo pipefail
+          auto=()
+          if [[ "$AUTO_RESUME" == "true" ]]; then auto+=(--auto-resume); fi
+          python scripts/quality_campaign.py --mode "$MODE" --recipe "$RECIPE" --stage "$STAGE" --campaign "$CAMPAIGN" \
+            --target-epochs "$TARGET_EPOCHS" --budget-minutes "$BUDGET_MINUTES" \
+            --commit "$(git rev-parse HEAD)" "${auto[@]}"
+  comparison:
+    needs: tests
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'quality-compare-48' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/local-translation-models'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - stage: 1h
+            campaign: ctc-alignment-v3
+            start_epoch: 16
+            budget_minutes: 20
+          - stage: 4h
+            campaign: ctc-alignment-v3-4h
+            start_epoch: 0
+            budget_minutes: 60
+    concurrency:
+      group: voxbridge-quality-${{ matrix.campaign }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client google-auth
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Train fixed-horizon arm with private checkpoints
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          STAGE: ${{ matrix.stage }}
+          CAMPAIGN: ${{ matrix.campaign }}
+          START_EPOCH: ${{ matrix.start_epoch }}
+          BUDGET_MINUTES: ${{ matrix.budget_minutes }}
+        run: |
+          set -euo pipefail
+          python scripts/quality_campaign.py --mode run --recipe ctc-alignment-v3 \
+            --stage "$STAGE" --campaign "$CAMPAIGN" --start-epoch "$START_EPOCH" \
+            --target-epochs 48 --budget-minutes "$BUDGET_MINUTES" --fixed-horizon \
+            --compare-dev-campaign ctc-alignment-v3 --compare-dev-epoch 16 \
+            --metrics-output "$RUNNER_TEMP/quality-$STAGE.json" --commit "$(git rev-parse HEAD)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quality-public-${{ matrix.stage }}
+          path: ${{ runner.temp }}/quality-${{ matrix.stage }}.json
+          if-no-files-found: ignore
+          retention-days: 14
+  comparison-report:
+    needs: comparison
+    if: >-
+      always() && needs.comparison.result != 'skipped' &&
+      github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+      github.event.label.name == 'quality-compare-48' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/local-translation-models'
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: quality-public-*
+          path: ${{ runner.temp }}/quality-reports
+          merge-multiple: true
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const lines = [
+              '## Scratch CTC: 1h vs 4h / 48-epoch comparison',
+              '',
+              `[Workflow run](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              'Same recipe and verified development split; independent CPU workers. No held-out test or deployment approval.',
+              ''
+            ];
+            const number = (x, digits = 2) => Number.isFinite(x) && x >= 0 ? x.toFixed(digits) : 'n/a';
+            const reasons = ['epoch-budget', 'dev-target-review', 'session-budget', 'in-progress'];
+            for (const stage of ['1h','4h']) {
+              lines.push(`### ${stage} audio arm`);
+              try {
+                const r = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP,'quality-reports',`quality-${stage}.json`),'utf8'));
+                if (r.schema !== 1 || r.stage !== stage || r.target_epochs !== 48 ||
+                    r.start_epoch !== (stage === '1h' ? 16 : 0) ||
+                    r.private_readback !== true || r.not_a_deployment_approval !== true ||
+                    !Array.isArray(r.blocks) || r.blocks.length < 1 || r.blocks.length > 13 ||
+                    !reasons.includes(r.reason)) throw new Error('Invalid report');
+                lines.push(`Training data: ${number(r.train_clips,0)} clips / ${number(r.audio_hours,3)} hours. Start: epoch ${r.start_epoch}. Stop: ${r.reason}.`);
+                lines.push(`Training compute: ${number(r.train_seconds)} s; session wall: ${number(r.wall_seconds)} s (excludes setup). Private checkpoints verified.`, '');
+                lines.push('| Epoch | WER % | Nonempty / dev | p95 compute (ms) | Critical mismatches | Final ≤700ms | Train seconds | Research gate |',
+                           '| ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
+                let last = r.start_epoch;
+                for (const b of r.blocks) {
+                  if (!Number.isInteger(b.epoch) || b.epoch <= last || b.epoch > 48) throw new Error('Invalid epoch');
+                  last = b.epoch;
+                  lines.push(`| ${b.epoch} | ${number(b.wer_pct)} | ${number(b.nonempty,0)}/${number(b.n,0)} | ${number(b.p95_compute_ms)} | ${number(b.critical_lexical_mismatches,0)} | ${number(b.final_within_700ms,0)} | ${number(b.training_seconds)} | ${b.research_eligible === true ? 'pass' : 'fail'} |`);
+                }
+                if (last !== 48) lines.push('', '48 epochs not confirmed; see the job conclusion and last durable checkpoint.');
+              } catch {
+                lines.push('No complete verified aggregate report available. Inspect the job status; do not infer a completed experiment.');
+              }
+              lines.push('');
+            }
+            lines.push('Compute latency is not end-to-end translation latency. Research gates do not authorize release or model version promotion.');
+            const body = lines.join('\n');
+            await core.summary.addRaw(body).write();
+            await github.rest.issues.createComment({...context.repo, issue_number: context.issue.number, body});

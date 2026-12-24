@@ -1,5 +1,7 @@
 # AssemblyAI streaming POC
 
+> **Historical research record.** Paid live profiles and legacy paid workflows have been retired. Commands and provider recommendations below describe the historical experiments, not current setup instructions. The current live runtime is local-only; use [LOCAL_CPU.md](LOCAL_CPU.md) and [LOCAL_REFERENCE.md](LOCAL_REFERENCE.md).
+
 Experimental loopback gateway with the **same TCP protocol** as
 [STREAMING.md](STREAMING.md) (Soniox), but backed by
 [AssemblyAI real-time translation](https://www.assemblyai.com/docs/streaming/real-time-translation):

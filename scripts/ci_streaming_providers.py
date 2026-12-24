@@ -9,10 +9,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import random
 
 import httpx
 import bench_speech as bench
+from paired_corpus import select, SHARDS, N, FLUID_N
 from ci_cloud_benchmark import service
 from ci_streaming_benchmark import stream_clip
 from ci_streaming_scale import download_models, empty_result, metrics
@@ -24,48 +24,7 @@ from streaming_guard import handle_guarded_client, pooled_groq_fallback, pooled_
 MODES = ("soniox-guarded", "assembly-agent-groq", "assembly-realtime-groq")
 MODELS = {"assembly-agent-groq": "assemblyai-stt-3-7-realtime-agent",
           "assembly-realtime-groq": "assemblyai-stt-3-7-realtime"}
-SHARDS = 4
-N = 80
 FLUID_MODES = ("soniox-guarded", "soniox-fluid")
-FLUID_N = 200
-
-
-def select(rows, *, fluid_pair=False):
-    """20 human and 20 synthetic per direction; stratify synthetic conditions."""
-    if len(rows) != 1000 or len({r["id"] for r in rows}) != 1000:
-        raise ValueError("Expected the prepared 1000-recording corpus")
-    rng = random.Random(20261222)
-    groups = []
-    size = 50 if fluid_pair else 20
-    for language in ("es", "en"):
-        subset = [r for r in rows if r["source"] == language]
-        for origin, condition, count in (("FLEURS", "original", size),
-                                          ("synthetic", "clean", 30 if fluid_pair else 10),
-                                          ("synthetic", "quiet", 10 if fluid_pair else 5),
-                                          ("synthetic", "noise-15db", 10 if fluid_pair else 5)):
-            eligible = sorted((r for r in subset if r["origin"] == origin
-                               and r["condition"] == condition), key=lambda r: r["id"])
-            groups.extend(rng.sample(eligible, count))
-    rng.shuffle(groups)
-    # Distribute language and origin evenly across all four workers.
-    ordered = []
-    for language in ("es", "en"):
-        for origin in ("FLEURS", "synthetic"):
-            ordered.append([r for r in groups if r["source"] == language and r["origin"] == origin])
-    selected = []
-    for shard in range(SHARDS):
-        shard_rows = [r for group_index, group in enumerate(ordered)
-                      for i, r in enumerate(group) if (i + group_index) % SHARDS == shard]
-        if not fluid_pair:
-            shard_rows = [r for group in ordered for r in group[shard*5:(shard+1)*5]]
-        rng.shuffle(shard_rows)
-        selected.extend(dict(r, provider_shard=shard) for r in shard_rows)
-    count = FLUID_N if fluid_pair else N
-    if len(selected) != count or len({r["sha256"] for r in selected}) != count:
-        raise ValueError(f"Expected {count} distinct waveforms")
-    if any(not 0 < r["duration_ms"] <= 25000 for r in selected):
-        raise ValueError("Invalid audio duration")
-    return selected
 
 
 async def compare(folder, rows, shard, output, keys, *, fluid_pair=False):
@@ -201,3 +160,4 @@ if __name__ == "__main__":
         download_models()
     else:
         aggregate(args.folder, args.corpus, fluid_pair=args.fluid_pair)
+

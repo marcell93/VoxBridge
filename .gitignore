@@ -60,3 +60,9 @@ voxbridge-cpu.toml
 
 # Private evaluation recordings and benchmark reports
 /bench-local/
+
+# Private training artifacts (Kaggle/Colab)
+*.pt
+voxbridge-input.zip
+input-receipt.json
+handoff.json

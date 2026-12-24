@@ -175,6 +175,8 @@ impl HttpTts {
             .context("tts_endpoint is required for http TTS")?;
         Ok(Self {
             client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 // XTTS clone on CPU can exceed 30s on the first utterances.
                 .timeout(std::time::Duration::from_secs(120))
                 .build()

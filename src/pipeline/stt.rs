@@ -47,6 +47,8 @@ impl HttpWhisperStt {
             .context("stt_endpoint is required for http STT")?;
         Ok(Self {
             client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(60))
                 .build()
                 .context("build STT HTTP client")?,

@@ -75,6 +75,7 @@ impl BridgeSession {
 
     /// Start outbound and/or inbound pipelines according to `mode`.
     pub fn start(config: Config, mode: SessionMode, controls: FeatureControls) -> Result<Self> {
+        config.validate_local_runtime()?;
         let running = Arc::new(AtomicBool::new(true));
         let mut startup = StartupGuard(Some(running.clone()));
         let (events_tx, _) = broadcast::channel::<PipelineEvent>(128);

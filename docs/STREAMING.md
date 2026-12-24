@@ -1,5 +1,7 @@
 # Experimental streaming speech translation
 
+> **Historical research record.** Paid live profiles and legacy paid workflows have been retired. Commands and provider recommendations below describe the historical experiments, not current setup instructions. The current live runtime is local-only; use [LOCAL_CPU.md](LOCAL_CPU.md) and [LOCAL_REFERENCE.md](LOCAL_REFERENCE.md).
+
 The measured Groq Turbo hybrid remains the default for new configurations.
 Soniox is an experimental alternative: capture 20 ms PCM frames continuously,
 stream them through a local TCP gateway to Soniox's real-time WebSocket,

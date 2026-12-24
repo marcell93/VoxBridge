@@ -42,8 +42,8 @@ enum Commands {
         /// Output path for the example config.
         #[arg(long, default_value = "voxbridge.toml")]
         path: PathBuf,
-        /// Choose Groq hybrid, experimental streaming/streaming-fluid, local CPU, or dummy routing.
-        #[arg(long, value_enum, default_value_t = ConfigProfile::Hybrid)]
+        /// Choose local CPU speech or dummy routing (no paid APIs).
+        #[arg(long, value_enum, default_value_t = ConfigProfile::Local)]
         profile: ConfigProfile,
     },
     /// Diagnose audio devices, config, and optional binaries.
@@ -118,9 +118,6 @@ enum Commands {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ConfigProfile {
-    Hybrid,
-    Streaming,
-    StreamingFluid,
     Local,
     Dummy,
 }
@@ -242,9 +239,6 @@ fn print_device(d: &DeviceInfo) {
 
 fn cmd_init_config(path: PathBuf, profile: ConfigProfile) -> Result<()> {
     let contents = match profile {
-        ConfigProfile::Hybrid => include_str!("../configs/hybrid-cpu.toml").to_owned(),
-        ConfigProfile::Streaming => include_str!("../configs/streaming-cpu.toml").to_owned(),
-        ConfigProfile::StreamingFluid => include_str!("../configs/streaming-fluid.toml").to_owned(),
         ConfigProfile::Local => include_str!("../configs/local-cpu.toml").to_owned(),
         ConfigProfile::Dummy => Config::default().to_toml_string()?,
     };
@@ -263,19 +257,7 @@ fn cmd_init_config(path: PathBuf, profile: ConfigProfile) -> Result<()> {
     file.write_all(contents.as_bytes())
         .with_context(|| format!("write config {}", path.display()))?;
     println!("Wrote {:?} configuration to {}", profile, path.display());
-    if profile == ConfigProfile::Hybrid {
-        println!("Cloud speech is opt-in: set GROQ_API_KEY in the gateway terminal and start");
-        println!("  python scripts/cloud_http_server.py --allow-cloud --stt groq");
-        println!("Start local Piper too. See docs/CLOUD.md. Use --profile local to stay offline.");
-    } else if profile == ConfigProfile::StreamingFluid {
-        println!("Experimental fluid streaming: start the guarded Soniox and Groq gateways");
-        println!("  python scripts/streaming_gateway.py --allow-cloud --fallback-groq --quiet-input --fluid-turns");
-        println!("Start modern bilingual Piper. Barge-in stays off until audio isolation is verified. See docs/CONVERSATION_FLUENCY.md.");
-    } else if profile == ConfigProfile::Streaming {
-        println!("Experimental cloud streaming: set SONIOX_API_KEY in the gateway terminal and start");
-        println!("  python scripts/streaming_gateway.py --allow-cloud");
-        println!("Start Piper too; use --mode outbound-only unless TTS supports both languages. See docs/STREAMING.md.");
-    } else if profile == ConfigProfile::Local {
+    if profile == ConfigProfile::Local {
         println!("Start local Whisper, OPUS-MT and Piper (docs/LOCAL_CPU.md).");
     }
     println!(
@@ -289,26 +271,26 @@ mod init_config_tests {
     use super::*;
 
     #[test]
-    fn hybrid_is_default_for_new_config_but_not_existing_files() {
+    fn local_is_default_for_new_config_but_not_existing_files() {
         let cli = Cli::try_parse_from(["voxbridge", "init-config"]).unwrap();
         assert!(matches!(
             cli.command,
             Commands::InitConfig {
-                profile: ConfigProfile::Hybrid,
+                profile: ConfigProfile::Local,
                 ..
             }
         ));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new.toml");
-        cmd_init_config(path.clone(), ConfigProfile::Hybrid).unwrap();
+        cmd_init_config(path.clone(), ConfigProfile::Local).unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(
             cfg.providers.stt_endpoint.as_deref(),
-            Some("http://127.0.0.1:8084/v1/audio/transcriptions")
+            Some("http://127.0.0.1:8080/v1/audio/transcriptions")
         );
         assert_eq!(
             cfg.providers.translator_endpoint.as_deref(),
-            Some("http://127.0.0.1:8084/v1/chat/completions")
+            Some("http://127.0.0.1:8082/v1/chat/completions")
         );
         assert_eq!(
             cfg.providers.tts_endpoint.as_deref(),
@@ -322,31 +304,10 @@ mod init_config_tests {
     }
 
     #[test]
-    fn fluid_profile_is_explicit_and_echo_safe() {
-        let cli = Cli::try_parse_from(["voxbridge", "init-config", "--profile", "streaming-fluid"]).unwrap();
-        assert!(matches!(cli.command, Commands::InitConfig { profile: ConfigProfile::StreamingFluid, .. }));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fluid.toml");
-        cmd_init_config(path.clone(), ConfigProfile::StreamingFluid).unwrap();
-        let config = Config::load(&path).unwrap();
-        assert!(config.pipeline.streaming_live_playback);
-        assert_eq!(config.providers.tts, "http-stream");
-        assert!(!config.pipeline.streaming_barge_in);
-        assert!(config.echo_gate.enabled);
-    }
-
-    #[test]
-    fn streaming_is_explicit_and_keeps_secrets_out_of_config() {
-        let cli = Cli::try_parse_from(["voxbridge", "init-config", "--profile", "streaming"]).unwrap();
-        assert!(matches!(cli.command, Commands::InitConfig { profile: ConfigProfile::Streaming, .. }));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("streaming.toml");
-        cmd_init_config(path.clone(), ConfigProfile::Streaming).unwrap();
-        let cfg = Config::load(&path).unwrap();
-        assert_eq!(cfg.providers.stt, "soniox");
-        assert_eq!(cfg.providers.translator, "streaming");
-        assert!(cfg.providers.stt_api_key.is_none());
-        assert!(!cfg.audio.mic_passthrough);
+    fn retired_paid_profiles_are_not_cli_options() {
+        for profile in ["hybrid", "streaming", "streaming-fluid"] {
+            assert!(Cli::try_parse_from(["voxbridge", "init-config", "--profile", profile]).is_err());
+        }
     }
 
     #[test]
