@@ -10,6 +10,11 @@ on:
         type: choice
         options: [local, kaggle]
         default: local
+      recipe:
+        description: Versioned training recipe (coverage-v2 requires verified pilot)
+        type: choice
+        options: [legacy, ctc-coverage-v2]
+        default: legacy
       retry_after_rejected_submission:
         description: One owner-reviewed Kaggle retry only after a verified rejected submission
         type: boolean
@@ -34,7 +39,7 @@ jobs:
     needs: tests
     if: >-
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-       contains(fromJSON('["colab-federated-local","colab-federated-kaggle","colab-federated-kaggle-retry"]'), github.event.label.name) &&
+       contains(fromJSON('["colab-federated-local","colab-federated-kaggle","colab-federated-kaggle-retry","colab-federated-quality"]'), github.event.label.name) &&
        github.event.sender.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.head.ref == 'research/local-translation-models') ||
@@ -43,10 +48,15 @@ jobs:
       group: voxbridge-colab-runtime
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
-      MODE: ${{ inputs.mode || ((github.event.label.name == 'colab-federated-kaggle' || github.event.label.name == 'colab-federated-kaggle-retry') && 'kaggle') || 'local' }}
-      CAMPAIGN: ${{ vars.COLAB_FEDERATED_CAMPAIGN || ((inputs.mode == 'kaggle' || github.event.label.name == 'colab-federated-kaggle' || github.event.label.name == 'colab-federated-kaggle-retry') && 'fedavg-kaggle-v1') || 'fedavg-v1' }}
+      MODE: ${{ inputs.mode || ((github.event.label.name == 'colab-federated-kaggle' || (github.event.label.name == 'colab-federated-kaggle-retry' || github.event.label.name == 'colab-federated-quality')) && 'kaggle') || 'local' }}
+      RECIPE: ${{ inputs.recipe || (github.event.label.name == 'colab-federated-quality' && 'ctc-coverage-v2') || 'legacy' }}
+      STAGE: ${{ vars.COLAB_FEDERATED_STAGE || '1h' }}
+      EPOCHS: ${{ vars.COLAB_FEDERATED_EPOCHS || ((inputs.recipe == 'ctc-coverage-v2' || github.event.label.name == 'colab-federated-quality') && '8') || '2' }}
+      QUALITY_CAMPAIGN: ${{ vars.QUALITY_CAMPAIGN || 'ctc-coverage-v2' }}
+      QUALITY_EPOCH: ${{ vars.COLAB_FEDERATED_QUALITY_EPOCH || '16' }}
+      CAMPAIGN: ${{ ((inputs.recipe == 'ctc-coverage-v2' || github.event.label.name == 'colab-federated-quality') && (vars.COLAB_FEDERATED_QUALITY_CAMPAIGN || 'fedavg-coverage-v2')) || vars.COLAB_FEDERATED_CAMPAIGN || ((inputs.mode == 'kaggle' || github.event.label.name == 'colab-federated-kaggle' || github.event.label.name == 'colab-federated-kaggle-retry') && 'fedavg-kaggle-v1') || 'fedavg-v1' }}
       SEQUENCE: ${{ vars.COLAB_FEDERATED_SEQUENCE || '1' }}
       KAGGLE_OWNER: ${{ vars.KAGGLE_OWNER || 'marcellcalero' }}
       KAGGLE_TRAINING_ENABLED: ${{ vars.KAGGLE_TRAINING_ENABLED }}
@@ -75,7 +85,7 @@ jobs:
           COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
         run: |
           python scripts/colab_federated_round.py --mode local --campaign "$CAMPAIGN" \
-            --sequence "$SEQUENCE" --commit "$(git rev-parse HEAD)"
+            --sequence "$SEQUENCE" --recipe "$RECIPE" --stage "$STAGE" --epochs "$EPOCHS" --quality-campaign "$QUALITY_CAMPAIGN" --quality-epoch "$QUALITY_EPOCH" --commit "$(git rev-parse HEAD)"
       - name: Real bounded Colab + Kaggle round
         if: env.MODE == 'kaggle'
         env:
@@ -88,4 +98,4 @@ jobs:
           retry=()
           if [[ "$REVIEWED_RETRY" == "true" ]]; then retry+=(--retry-after-rejected-submission); fi
           python scripts/colab_federated_round.py --mode kaggle --campaign "$CAMPAIGN" \
-            --sequence "$SEQUENCE" --owner "$KAGGLE_OWNER" --commit "$(git rev-parse HEAD)" "${retry[@]}"
+            --sequence "$SEQUENCE" --recipe "$RECIPE" --stage "$STAGE" --epochs "$EPOCHS" --quality-campaign "$QUALITY_CAMPAIGN" --quality-epoch "$QUALITY_EPOCH" --owner "$KAGGLE_OWNER" --commit "$(git rev-parse HEAD)" "${retry[@]}"

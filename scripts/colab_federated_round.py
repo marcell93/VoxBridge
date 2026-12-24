@@ -26,8 +26,11 @@ from colab_transfer import RuntimeFiles, digest, execute
 from kaggle_rioplatense_data import safe_extract, restore_input
 import kaggle_rioplatense_dispatch as kaggle
 import rioplatense_federated as fed
+import rioplatense_quality as quality
+import colab_runtime_smoke as runtime_api
+from kaggle_rioplatense_data import STAGES
 
-MODULES = ("rioplatense_federated", "colab_remote_worker", "colab_transfer",
+MODULES = ("rioplatense_quality", "rioplatense_federated", "colab_remote_worker", "colab_transfer",
            "colab_runtime_smoke", "kaggle_rioplatense_data", "rioplatense_drive",
            "reassemble_rioplatense_benchmark", "local_streaming_asr", "paired_corpus",
            "bench_speech", "evaluate_rioplatense", "train_rioplatense", "rioplatense_scratch")
@@ -100,11 +103,11 @@ def kaggle_preflight(owner, config, cli=kaggle.command):
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", owner):
         raise ValueError("Invalid Kaggle owner")
     ref = f"{owner}/voxbridge-fed-{config['campaign']}-{config['round']:03}"
-    dataset = f"{owner}/voxbridge-rioplatense-1h"
+    dataset = f"{owner}/voxbridge-rioplatense-{config.get('stage','1h')}"
     if os.environ.get("KAGGLE_TRAINING_ENABLED") == "true":
         raise Refused("Disable the separate Kaggle scheduler before a federated run")
     for slot in kaggle.SLOTS:
-        if kaggle.status(f"{owner}/voxbridge-scratch-rioplatense-1h-{slot}", cli) in kaggle.ACTIVE:
+        if kaggle.status(f"{owner}/voxbridge-scratch-rioplatense-{config.get('stage','1h')}-{slot}", cli) in kaggle.ACTIVE:
             raise Refused("Existing Kaggle training active; no additional launch")
     if kaggle.status(ref, cli) != "missing":
         raise Refused("Kaggle round already exists; inspect it, do not overwrite")
@@ -121,7 +124,8 @@ KAGGLE_SOURCE_LIMIT = 900_000
 
 
 def build_kernel(kernel, config, ref, dataset, parent):
-    template = fed.initial()
+    recipe=config.get("recipe","legacy")
+    template = fed.initial(recipe)
     weights = fed.read_state(parent, template)
     expected = config["parent_sha256"]
     if fed.fingerprint(weights) != expected:
@@ -135,6 +139,9 @@ def build_kernel(kernel, config, ref, dataset, parent):
         if fed.fingerprint(template) != expected:
             raise ValueError("Round 1 parent is not deterministic initialization")
         checkpoint = None
+    elif recipe==quality.RECIPE:
+        # Round 2+ uses explicit, exactly representable float16 transport.
+        checkpoint=base64.b64encode(fed.transport_bytes(weights)).decode()
     else:
         checkpoint = base64.b64encode(zlib.compress(parent.read_bytes(),9)).decode()
     source = ("import base64,sys,tempfile,zlib\nfrom pathlib import Path\n"
@@ -143,11 +150,13 @@ def build_kernel(kernel, config, ref, dataset, parent):
               "    root=Path(d)\n"
               "    for name,payload in FILES.items(): (root/name).write_bytes(zlib.decompress(base64.b64decode(payload)))\n"
               "    sys.path.insert(0,d)\n"
-              "    from rioplatense_federated import initial,read_state,run_worker,fingerprint\n"
-              "    parent=initial()\n"
+              "    from rioplatense_federated import initial,read_state,read_transport,run_worker,fingerprint\n"
+              "    parent=initial(CONFIG.get('recipe','legacy'))\n"
               "    if PARENT is not None:\n"
-              "        (root/'parent.npz').write_bytes(zlib.decompress(base64.b64decode(PARENT)))\n"
-              "        parent=read_state(root/'parent.npz',parent)\n"
+              "        payload=base64.b64decode(PARENT)\n"
+              "        compact=CONFIG.get('recipe')=='ctc-coverage-v2'\n"
+              "        (root/'parent.npz').write_bytes(payload if compact else zlib.decompress(payload))\n"
+              "        parent=(read_transport if compact else read_state)(root/'parent.npz',parent)\n"
               "    if fingerprint(parent)!=CONFIG['parent_sha256']: raise ValueError('Kaggle parent fingerprint mismatch')\n"
               "    run_worker(Path('/kaggle/input'),root,CONFIG,'b',parent,Path('/kaggle/working/update.zip'))\n")
     size = len(source.encode())
@@ -163,7 +172,7 @@ def build_kernel(kernel, config, ref, dataset, parent):
     return size
 
 
-def kaggle_worker(root, config, ref, dataset, cli=kaggle.command):
+def submit_kaggle(root,cli=kaggle.command):
     # Package was validated before any provisioning. Never rebuild after a
     # failed submission or attempt a silent retry.
     if not (root/"kernel/kernel.py").is_file():
@@ -172,7 +181,34 @@ def kaggle_worker(root, config, ref, dataset, cli=kaggle.command):
     if result.returncode:
         kaggle.safe_diagnostic(result)
         raise Refused("Kaggle submission unsuccessful or ambiguous; no retry")
-    deadline = time.monotonic()+900
+    return True
+
+
+def wait_kaggle_running(ref,cli=kaggle.command,seconds=540):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        status=kaggle.status(ref,cli)
+        if status=="running":
+            return
+        if status not in kaggle.ACTIVE:
+            raise Refused("Kaggle did not remain active before Colab launch; inspect, no retry")
+        time.sleep(10)
+    raise Refused("Kaggle did not start within queue budget; no Colab launch")
+
+
+def confirm_colab_available():
+    # Read-only subscription/eligibility/inventory preflight before Kaggle
+    # submission; colab() validates again immediately before provisioning.
+    token=runtime_api.refresh(json.loads(os.environ["COLAB_EXEC_OAUTH_JSON"]))
+    mcp=runtime_api.Mcp(token)
+    mcp.connect()
+    runtime_api.preflight(runtime_api.Api(token),mcp,"cpu")
+
+
+def kaggle_worker(root, config, ref, dataset, cli=kaggle.command, submitted=False):
+    if not submitted:
+        submit_kaggle(root,cli)
+    deadline = time.monotonic()+1200
     while time.monotonic() < deadline:
         status = kaggle.status(ref, cli)
         if status == kaggle.SUCCESS:
@@ -204,11 +240,19 @@ def restore_parent(store, root, args, identity, template):
             or prev["global_sha256"] != fed.fingerprint(weights)
             or prev["not_a_deployment_approval"] is not True):
         raise ValueError("Previous global checkpoint invalid")
+    if (cfg.get("recipe","legacy")!=args.recipe or cfg["stage"]!=args.stage
+            or cfg["local_epochs"]!=args.epochs
+            or (args.recipe==quality.RECIPE and cfg.get("recipe_sha256")!=digest(Path(quality.__file__)))):
+        raise Refused("Different round recipe; use a reviewed experiment, not a mismatched parent")
     current = prev["dev"]["candidate"]
     if current["errors"] or current["n"] <= 0 or not math_isfinite(current["wer_pct"]):
         raise ValueError("Previous validation not verified")
     if current["wer_pct"] < 5 and current["nonempty"] == current["n"]:
         raise Refused("Dev target reached; review separately")
+    if args.recipe==quality.RECIPE and not prev.get("compact_transport_validated"):
+        raise Refused("Previous candidate did not validate compact transport")
+    if args.recipe==quality.RECIPE and not quality.research_eligible(current):
+        raise Refused("Previous round has inadequate coverage or WER; review before further compute")
     if args.sequence > 4:
         # Deliberately require manual research review after four bounded rounds.
         raise Refused("Initial four-round research budget exhausted")
@@ -252,20 +296,41 @@ def validate_retry_config(store, root, original, config):
         raise Refused("Retry config does not match original experiment")
 
 
+def verify_quality_pilot(store,root,args,identity):
+    from quality_campaign import checkpoint_name, CHECKPOINT_LIMIT
+    archive=root/"quality-proof.zip"
+    store.get(checkpoint_name(args.quality_campaign,args.quality_epoch),archive)
+    safe_extract(archive,root/"quality-proof",limit=CHECKPOINT_LIMIT)
+    rec=json.loads((root/"quality-proof/summary.json").read_text())
+    settings=rec["settings"]
+    if (rec["epoch"]!=args.quality_epoch or settings["campaign"]!=args.quality_campaign
+            or settings["recipe"]!=quality.RECIPE or settings["recipe_sha256"]!=digest(Path(quality.__file__))
+            or settings["stage"]!=args.stage or settings["dev_sha256"]!=identity["dev_sha256"]
+            or settings["stage_sha256"]!=identity["stage_sha256"]
+            or digest(root/"quality-proof/training.pt")!=rec["checkpoint_sha256"]
+            or rec["not_a_deployment_approval"] is not True
+            or rec["history"][-1]["epoch"]!=args.quality_epoch
+            or not quality.research_eligible(rec["history"][-1]["dev"])):
+        raise Refused("Measured quality pilot has not passed coverage and WER gates")
+
 def run(store, args, root):
     if os.environ.get("COLAB_FREE_CONFIRMED") != "true" or os.environ.get("COLAB_REAL_TRAINING_CONFIRMED") != "true":
         raise Refused("Explicit free-only and training confirmations required")
     if not COMMIT.fullmatch(args.commit):
         raise ValueError("Immutable commit required")
     name, marker, original = select_attempt(store,args.campaign,args.sequence,args.mode,args.retry_after_rejected_submission)
-    store.get("input-1h.zip", root/"input.zip")
+    fed.round_settings(args.recipe,args.stage,args.epochs)
+    store.get(f"input-{args.stage}.zip", root/"input.zip")
     safe_extract(root/"input.zip", root/"input")
-    identity = restore_input(root/"input", root/"verified", fed.STAGE)
-    parent = restore_parent(store, root, args, identity, fed.initial())
+    identity = restore_input(root/"input", root/"verified", args.stage)
+    parent = restore_parent(store, root, args, identity, fed.initial(args.recipe))
     providers = {"a":"colab-cpu", "b":"kaggle-cpu" if args.mode=="kaggle" else "github-cpu"}
-    config = fed.plan(root/"verified", identity, args.campaign, args.sequence, args.commit, parent, providers)
+    config = fed.plan(root/"verified", identity, args.campaign, args.sequence, args.commit, parent, providers,
+                      args.recipe,args.stage,args.epochs)
     if original is not None:
         validate_retry_config(store,root,original,config)
+    if args.recipe==quality.RECIPE:
+        verify_quality_pilot(store,root,args,identity)
     (root/"config.json").write_text(json.dumps(config, sort_keys=True))
     np.savez(root/"parent.npz", **parent)
     srczip(root/"source.zip")
@@ -283,10 +348,18 @@ def run(store, args, root):
     before = time.monotonic()
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = []
-        # Start the other worker only once the Colab VM received verified data.
+        aligned = args.mode=="kaggle" and args.recipe==quality.RECIPE
+        if aligned:
+            # Queue the slow-starting provider first. Do not start Colab if
+            # Kaggle fails/never runs, and do not create replacement notebooks.
+            confirm_colab_available()
+            submit_kaggle(root)
+            wait_kaggle_running(ref)
+            pending.append(pool.submit(kaggle_worker,root,config,ref,dataset,submitted=True))
         def ready():
-            pending.append(pool.submit(kaggle_worker, root, config, ref, dataset)
-                           if args.mode == "kaggle" else pool.submit(local_worker, root))
+            if not aligned:
+                pending.append(pool.submit(kaggle_worker,root,config,ref,dataset)
+                               if args.mode=="kaggle" else pool.submit(local_worker,root))
         lifecycle = colab(lambda m,r,d:colab_worker(m,r,d,root,ready), "cpu")
         if len(pending) != 1 or lifecycle.get("cleanup") != "delete-confirmed":
             raise Refused("Missing peer or runtime cleanup")
@@ -299,19 +372,33 @@ def run(store, args, root):
         raise ValueError("Merged checkpoint did not change")
     raw_overlap = max(0.,min(ra["finished_unix"],rb["finished_unix"])-max(ra["started_unix"],rb["started_unix"]))
     overlap = min(raw_overlap, ra["training_seconds"], rb["training_seconds"])
-    dev = fed.evaluate_pair(root/"verified",parent,combined)
+    dev = fed.evaluate_pair(root/"verified",parent,combined,args.recipe)
+    compact_valid=False
+    compact_metrics=None
+    if args.recipe==quality.RECIPE:
+        compact=fed.transport_roundtrip(combined)
+        compact_metrics=fed.evaluate_pair(root/"verified",parent,compact,args.recipe)["candidate"]
+        full=dev["candidate"]
+        compact_valid=(compact_metrics["wer_pct"]<=full["wer_pct"]+.1
+                       and compact_metrics["nonempty"]>=full["nonempty"]
+                       and compact_metrics["critical_lexical_mismatches"]<=full["critical_lexical_mismatches"])
+        if compact_valid:
+            combined=compact
+            dev["candidate"]=compact_metrics
     # Matched two-epoch single-machine control; optimizer trajectory differs.
-    examples, counts = fed.prepare_features(root/"verified"/"manifests/train-1h.jsonl")
+    examples, counts = fed.preparer(args.recipe)(root/"verified"/"manifests"/f"train-{args.stage}.jsonl")
     if counts["clips"] != ra["counts"]["clips"]+rb["counts"]["clips"]:
         raise ValueError("Shards lost or duplicated feasible clips")
     t = time.monotonic()
-    serial, losses = fed.train_arrays(parent,examples)
+    serial, losses = fed.train_arrays(parent,examples,epochs=args.epochs,recipe=args.recipe,
+                                      epoch_offset=(args.sequence-1)*args.epochs)
     serial_seconds = time.monotonic()-t
-    control = fed.evaluate_pair(root/"verified",parent,serial)["candidate"]
+    control = fed.evaluate_pair(root/"verified",parent,serial,args.recipe)["candidate"]
     summary = {"config":config,"global_sha256":fed.fingerprint(combined),"workers":[ra,rb],
                "distributed_wall_seconds":distributed_seconds,"training_overlap_seconds_estimate":overlap,
                "observed_parallel_training":overlap>5,"serial_training_seconds":serial_seconds,
                "serial_dev":control,"serial_losses":losses,"dev":dev,
+               "compact_transport_validated":compact_valid,"compact_dev":compact_metrics,
                "runtime_cleanup":lifecycle["cleanup"],"not_a_deployment_approval":True}
     clean = root/"aggregate"
     clean.mkdir()
@@ -327,6 +414,9 @@ def run(store, args, root):
             "local_losses":[ra["losses"],rb["losses"]],"distributed_wall_seconds":distributed_seconds,
             "training_overlap_seconds_estimate":overlap,"observed_parallel_training":overlap>5,
             "serial_training_seconds":serial_seconds,"serial_dev":control,"dev":dev,
+            "recipe":args.recipe,"stage":args.stage,"epochs":args.epochs,
+            "compact_transport_validated":compact_valid,
+            "research_eligible":quality.research_eligible(dev["candidate"]),
             "private_global_readback":True,"runtime_cleanup":lifecycle["cleanup"],
             "not_a_deployment_approval":True}
 
@@ -338,6 +428,11 @@ def main():
     p.add_argument("--sequence",type=int,default=1)
     p.add_argument("--owner",default="marcellcalero")
     p.add_argument("--commit",required=True)
+    p.add_argument("--recipe",choices=("legacy",quality.RECIPE),default="legacy")
+    p.add_argument("--stage",choices=STAGES,default="1h")
+    p.add_argument("--epochs",type=int,default=2)
+    p.add_argument("--quality-campaign",default="ctc-coverage-v2")
+    p.add_argument("--quality-epoch",type=int,default=16)
     p.add_argument("--retry-after-rejected-submission",action="store_true",
                    help="Explicitly owner-reviewed one-time retry; same failed Kaggle round only")
     a = p.parse_args()

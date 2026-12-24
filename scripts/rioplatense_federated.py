@@ -15,6 +15,8 @@ import time
 import zipfile
 
 import numpy as np
+import rioplatense_quality as quality
+from kaggle_rioplatense_data import STAGES
 
 from kaggle_rioplatense_data import HEX, safe_extract, restore_input
 from rioplatense_scratch import (ARCH, SEED, VOCAB, make_model, verified_rows,
@@ -43,11 +45,14 @@ def state(model):
     return {k: v.detach().cpu().numpy().copy() for k, v in model.state_dict().items()}
 
 
-def initial():
+def initial(recipe="legacy"):
     # Explicit portable initialization, not dependent on torch's RNG version.
     rng = np.random.Generator(np.random.PCG64(SEED))
-    return {k: rng.uniform(-1/math.sqrt(HIDDEN), 1/math.sqrt(HIDDEN), v.shape).astype("<f4")
-            for k, v in sorted(state(make_model(HIDDEN)).items())}
+    weights = {k: rng.uniform(-1/math.sqrt(HIDDEN), 1/math.sqrt(HIDDEN), v.shape).astype("<f4")
+               for k, v in sorted(state(make_model(HIDDEN)).items())}
+    if recipe not in ("legacy",quality.RECIPE):
+        raise ValueError("Unknown training recipe")
+    return quality.initialize(weights) if recipe==quality.RECIPE else weights
 
 
 def check_state(weights, template):
@@ -99,25 +104,37 @@ def average(updates, counts, template):
     return check_state(result, template)
 
 
-def plan(data, identity, campaign, round_id, commit, parent, providers):
-    verified_rows(data, STAGE)
-    shards = split(read_jsonl(data/"manifests"/f"train-{STAGE}.jsonl"))
-    return {"schema": 1, "architecture": ARCH, "vocab": list(VOCAB), "campaign": campaign,
-            "round": round_id, "commit": commit, "stage": STAGE, "stage_sha256": identity["stage_sha256"],
+def round_settings(recipe="legacy", stage=STAGE, epochs=EPOCHS):
+    if recipe=="legacy" and stage==STAGE and epochs==EPOCHS:
+        return {}
+    if recipe!=quality.RECIPE or stage not in STAGES or not 1<=epochs<=16:
+        raise ValueError("Invalid versioned round recipe")
+    return {"recipe":recipe,"stage":stage,"local_epochs":epochs,
+            "recipe_sha256":digest(Path(quality.__file__))}
+
+
+def plan(data, identity, campaign, round_id, commit, parent, providers,
+         recipe="legacy", stage=STAGE, epochs=EPOCHS):
+    extra=round_settings(recipe,stage,epochs)
+    verified_rows(data, stage)
+    shards = split(read_jsonl(data/"manifests"/f"train-{stage}.jsonl"))
+    return {"schema": 2 if extra else 1, "architecture": ARCH, "vocab": list(VOCAB), "campaign": campaign,
+            "round": round_id, "commit": commit, "stage": stage, "stage_sha256": identity["stage_sha256"],
             "dev_sha256": identity["dev_sha256"], "files_sha256": hashlib.sha256(json.dumps(identity["files"], sort_keys=True).encode()).hexdigest(),
             "parent_sha256": fingerprint(parent), "hidden": HIDDEN, "batch": BATCH,
-            "local_epochs": EPOCHS, "lr": LR, "optimizer": "AdamW-reset", "threads": THREADS,
+            "local_epochs": epochs, "lr": LR, "optimizer": "AdamW-reset", "threads": THREADS,
             "shards": {s: {"clips": len(rows), "sha256": stage_fingerprint(rows), "provider": providers[s]}
-                       for s, rows in shards.items()}}
+                       for s, rows in shards.items()}, **extra}
 
 
 def validate_plan(data, identity, config, parent):
     if config != plan(data, identity, config["campaign"], config["round"], config["commit"], parent,
-                      {s: config["shards"][s]["provider"] for s in SHARDS}):
+                      {s: config["shards"][s]["provider"] for s in SHARDS},
+                      config.get("recipe","legacy"),config["stage"],config["local_epochs"]):
         raise ValueError("Worker data, base model or configuration mismatch")
 
 
-def train_arrays(parent, examples, epochs=EPOCHS, batch_size=BATCH):
+def train_arrays(parent, examples, epochs=EPOCHS, batch_size=BATCH, recipe="legacy", epoch_offset=0):
     import torch
     torch.manual_seed(SEED)
     torch.set_num_threads(THREADS)
@@ -125,6 +142,10 @@ def train_arrays(parent, examples, epochs=EPOCHS, batch_size=BATCH):
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
     losses = []
     for epoch in range(1, epochs+1):
+        if recipe==quality.RECIPE:
+            value=quality.train_epoch(model,optimizer,examples,batch_size,epoch_offset+epoch)
+            losses.append(value)
+            continue
         total, count = 0., 0
         for batch in batches(examples, batch_size, epoch=epoch):
             optimizer.zero_grad(set_to_none=True)
@@ -145,18 +166,53 @@ def train_arrays(parent, examples, epochs=EPOCHS, batch_size=BATCH):
     return weights, losses
 
 
+def transport_roundtrip(weights):
+    """Explicit half precision transport research; float32 compute unchanged."""
+    result={k:v.astype("<f2").astype("<f4") for k,v in weights.items()}
+    return check_state(result,weights)
+
+
+def transport_bytes(weights):
+    """Only encode exactly representable float32 parent; never silently round."""
+    import io
+    exact=transport_roundtrip(weights)
+    if fingerprint(exact)!=fingerprint(weights):
+        raise ValueError("Parent does not have an exact compact representation")
+    out=io.BytesIO()
+    np.savez_compressed(out,**{k:v.astype("<f2") for k,v in weights.items()})
+    return out.getvalue()
+
+
+def read_transport(path,template):
+    if not 0<path.stat().st_size<=MAX_UPDATE:
+        raise ValueError("Invalid compact checkpoint size")
+    with zipfile.ZipFile(path) as z:
+        names=[i.filename for i in z.infolist()]
+        if set(names)!={k+".npy" for k in template} or len(names)!=len(template) or sum(i.file_size for i in z.infolist())>MAX_UPDATE:
+            raise ValueError("Invalid compact checkpoint inventory")
+    with np.load(path,allow_pickle=False) as z:
+        if any(z[k].dtype!=np.dtype("<f2") for k in z.files):
+            raise ValueError("Expected compact float16 transport")
+        return check_state({k:z[k].astype("<f4") for k in z.files},template)
+
+
+def preparer(recipe):
+    return quality.prepare_features if recipe==quality.RECIPE else prepare_features
+
 def worker(data, identity, config, shard, parent, output):
     validate_plan(data, identity, config, parent)
-    rows = split(read_jsonl(data/"manifests"/f"train-{STAGE}.jsonl"))[shard]
+    recipe=config.get("recipe","legacy")
+    rows = split(read_jsonl(data/"manifests"/f"train-{config['stage']}.jsonl"))[shard]
     output.mkdir()
     # Only this manifest is passed to the trainer; never prepare dev features.
     manifest = output/"shard.jsonl"
     manifest.write_text("".join(json.dumps(r, ensure_ascii=False)+"\n" for r in rows))
-    examples, counts = prepare_features(manifest)
+    examples, counts = preparer(recipe)(manifest)
     manifest.unlink()
     start = time.time()
     t = time.monotonic()
-    weights, losses = train_arrays(parent, examples)
+    weights, losses = train_arrays(parent,examples,epochs=config["local_epochs"],recipe=recipe,
+                                  epoch_offset=(config["round"]-1)*config["local_epochs"])
     elapsed = time.monotonic() - t
     end = time.time()
     np.savez(output/"update.npz", **weights)
@@ -182,7 +238,7 @@ def contribution(archive, output, config, shard, template):
             or rec["provider"] != config["shards"][shard]["provider"]
             or type(n) is not int or type(excluded) is not int or n <= 0 or excluded < 0
             or n+excluded != config["shards"][shard]["clips"]
-            or len(rec["losses"]) != EPOCHS or any(not math.isfinite(v) or v < 0 for v in rec["losses"])
+            or len(rec["losses"]) != config.get("local_epochs",EPOCHS) or any(not math.isfinite(v) or v < 0 for v in rec["losses"])
             or not all(math.isfinite(rec[k]) for k in ("training_seconds","started_unix","finished_unix"))
             or rec["training_seconds"] <= 0
             or abs(rec["finished_unix"]-rec["started_unix"]-rec["training_seconds"]) > 2):
@@ -194,12 +250,13 @@ def contribution(archive, output, config, shard, template):
     return weights, rec
 
 
-def evaluate_pair(data, parent, candidate):
+def evaluate_pair(data, parent, candidate, recipe="legacy"):
     import torch
     configure_cpu(THREADS)
     torch.set_num_threads(THREADS)
     clips = list(cv_clips(data/"manifests/dev.jsonl"))
-    result = {k: score(ScratchEngine(model_for(v)), clips)
+    engine=quality.QualityEngine if recipe==quality.RECIPE else ScratchEngine
+    result = {k: score(engine(model_for(v)), clips)
               for k, v in (("parent", parent), ("candidate", candidate))}
     if any(r["errors"] or not r["n"] or not math.isfinite(r["wer_pct"]) for r in result.values()):
         raise ValueError("Invalid dev benchmark")
@@ -207,7 +264,7 @@ def evaluate_pair(data, parent, candidate):
 
 
 def run_worker(portable, root, config, shard, parent, archive):
-    identity = restore_input(portable, root/"data", STAGE)
+    identity = restore_input(portable, root/"data", config["stage"])
     receipt = worker(root/"data", identity, config, shard, parent, root/"update")
     make_zip(root/"update", archive)
     return {"bytes": archive.stat().st_size, "sha256": digest(archive),
@@ -221,7 +278,7 @@ def main():
     a = p.parse_args()
     config = json.loads((a.root/"config.json").read_text())
     safe_extract(a.root/"input.zip", a.root/"input")
-    parent = read_state(a.root/"parent.npz", initial())
+    parent = read_state(a.root/"parent.npz", initial(config.get("recipe","legacy")))
     rec = run_worker(a.root/"input", a.root, config, a.shard, parent, a.root/"result.zip")
     print("VOXBRIDGE_REMOTE:"+json.dumps(rec, allow_nan=False))
 

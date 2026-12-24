@@ -1,0 +1,185 @@
+"""Deterministic quality recipe, restart, gating and transport tests."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+import torch
+import rioplatense_quality as q
+import rioplatense_federated as f
+import quality_campaign as campaign
+import colab_federated_round as c
+
+
+def metrics(wer=80., nonempty=10, critical=2):
+    return {"n":10,"errors":0,"nonempty":nonempty,"wer_pct":wer,
+            "critical_lexical_mismatches":critical}
+
+
+class QualityTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(2)
+        torch.manual_seed(3)
+
+    def examples(self):
+        rng=np.random.default_rng(7)
+        return [(torch.tensor(rng.normal(size=(16,64)),dtype=torch.float32),
+                 torch.tensor([2,3,3,4],dtype=torch.long)) for _ in range(4)]
+
+    def test_causal_downsample_chunk_parity(self):
+        # Numeric input, not real speech; checks stream offset and frame phase.
+        raw=(np.arange(3201,dtype=np.int16)%127).astype("<i2").tobytes()
+        full=q.QualityFramer().push(raw)
+        stream=q.QualityFramer()
+        pieces=[stream.push(raw[i:i+306]) for i in range(0,len(raw),306)]
+        np.testing.assert_allclose(np.concatenate(pieces),full,rtol=1e-5,atol=1e-5)
+        self.assertGreater(len(full),0)
+
+    def test_recipe_and_real_ctc_gradient(self):
+        old=f.initial()
+        new=f.initial(q.RECIPE)
+        self.assertNotEqual(f.fingerprint(old),f.fingerprint(new))
+        self.assertEqual(float(new["output.bias"][0]),-1.5)
+        self.assertEqual(f.fingerprint(new),f.fingerprint(f.initial(q.RECIPE)))
+        for epoch in (1,3):
+            model=f.model_for(new)
+            loss=q.objective(model,self.examples(),"cpu",epoch)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters()))
+        trained,losses=f.train_arrays(new,self.examples(),epochs=3,recipe=q.RECIPE)
+        self.assertEqual(len(losses),3)
+        self.assertNotEqual(f.fingerprint(new),f.fingerprint(trained))
+
+    def test_resume_exactly_matches_uninterrupted_optimizer(self):
+        weights=f.initial(q.RECIPE)
+        model=f.model_for(weights)
+        opt=torch.optim.AdamW(model.parameters(),lr=q.LR)
+        examples=self.examples()
+        opts={"recipe":q.RECIPE}
+        loss=q.train_epoch(model,opt,examples,2,1)
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"checkpoint.pt"
+            q.save_state(path,model,opt,opts,1,[loss],[],None)
+            resumed=f.model_for(weights)
+            optimizer=torch.optim.AdamW(resumed.parameters(),lr=q.LR)
+            state=q.load_state(path,resumed,optimizer,opts)
+            self.assertEqual(state["epoch"],1)
+            a=q.train_epoch(model,opt,examples,2,2)
+            b=q.train_epoch(resumed,optimizer,examples,2,2)
+            self.assertEqual(a,b)
+            self.assertEqual(f.fingerprint(f.state(model)),f.fingerprint(f.state(resumed)))
+            with self.assertRaises(ValueError):
+                q.load_state(path,resumed,optimizer,{"recipe":"other"})
+
+    def test_deadline_and_quality_gates(self):
+        model=f.model_for(f.initial(q.RECIPE))
+        opt=torch.optim.AdamW(model.parameters(),lr=q.LR)
+        self.assertIsNone(q.train_epoch(model,opt,self.examples(),2,1,deadline=0))
+        self.assertFalse(q.research_eligible(metrics(100.,0)))
+        self.assertFalse(q.research_eligible(metrics(99.,9)))
+        self.assertTrue(q.research_eligible(metrics()))
+        self.assertTrue(q.better(metrics(79.),metrics(80.)))
+        self.assertFalse(q.better(metrics(79.,critical=3),metrics(80.)))
+        self.assertFalse(q.better(metrics(81.),metrics(80.)))
+        plateau=[{"epoch":e,"dev":metrics()} for e in (4,8,12,16)]
+        self.assertEqual(q.stop_reason(plateau,48),"dev-plateau-review")
+        improved=plateau[:-1]+[{"epoch":16,"dev":metrics(75.)}]
+        self.assertIsNone(q.stop_reason(improved,48))
+        self.assertEqual(q.stop_reason([{"epoch":4,"dev":metrics(4.)}],48),"dev-target-review")
+
+    def test_compact_exact_round_two_kernel(self):
+        weights=f.initial(q.RECIPE)
+        parent=f.transport_roundtrip(weights)
+        self.assertNotEqual(f.fingerprint(weights),f.fingerprint(parent))
+        with self.assertRaises(ValueError):
+            f.transport_bytes(weights)
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); file=root/"parent.npz"
+            file.write_bytes(f.transport_bytes(parent))
+            self.assertEqual(f.fingerprint(f.read_transport(file,weights)),f.fingerprint(parent))
+            np.savez(file,**parent)
+            cfg={"round":2,"recipe":q.RECIPE,"parent_sha256":f.fingerprint(parent)}
+            size=c.build_kernel(root/"kernel",cfg,"owner/round","owner/data",file)
+            print(f"KAGGLE_COMPACT_ROUND_TWO_BYTES={size}")
+            self.assertLess(size,c.KAGGLE_SOURCE_LIMIT)
+            code=(root/"kernel/kernel.py").read_text()
+            before=list(sys.path)
+            try:
+                with patch.object(f,"run_worker") as worker:
+                    exec(compile(code,"kernel.py","exec"),{})
+                    worker.assert_called_once()
+                    self.assertEqual(f.fingerprint(worker.call_args.args[4]),cfg["parent_sha256"])
+            finally:
+                sys.path[:]=before
+
+    def test_kaggle_alignment_wait_and_fail_closed(self):
+        with patch.object(c.kaggle,"status",side_effect=["queued","running"]),patch.object(c.time,"sleep"):
+            c.wait_kaggle_running("owner/round",seconds=10)
+        with patch.object(c.kaggle,"status",return_value="complete"):
+            with self.assertRaises(c.Refused):
+                c.wait_kaggle_running("owner/round",seconds=10)
+
+    def test_plan_selects_latest_without_launch(self):
+        class Store:
+            def __init__(self,files): self.files=set(files)
+            def find(self,name): return name in self.files
+        st=Store(["quality-test-004.zip","quality-test-008.zip","storage-proof-v1.zip","input-1h.zip"])
+        self.assertEqual(campaign.choose_latest(st,"test",16),8)
+        a=SimpleNamespace(campaign="test",stage="1h",target_epochs=16,budget_minutes=20)
+        plan=campaign.available_plan(st,a)
+        self.assertEqual(plan["latest_checkpoint_epoch"],8)
+        self.assertTrue(plan["read_only"])
+        self.assertTrue(plan["input_available"])
+
+    def test_durable_block_and_resume(self):
+        class Store:
+            def __init__(self): self.files={"storage-proof-v1.zip":b"proof"}
+            def find(self,name): return name in self.files
+            def get(self,name,dest): dest.write_bytes(self.files.get(name,b"input"))
+            def put(self,name,source):
+                if name in self.files: raise ValueError("duplicate")
+                self.files[name]=source.read_bytes()
+        store=Store()
+        identity={"stage_sha256":"a"*64,"dev_sha256":"b"*64}
+        args=SimpleNamespace(commit="c"*40,stage="1h",campaign="test",start_epoch=0,
+            target_epochs=4,block_epochs=2,budget_minutes=5)
+        examples=self.examples()
+        # Exercise actual optimizer, archive, state and immutable handoff,
+        # with a simulated private store and synthetic tensors.
+        from kaggle_rioplatense_data import safe_extract as unpack
+        def extract(src,dest,**kw):
+            if src.name=="input.zip":
+                dest.mkdir()
+            else:
+                unpack(src,dest,**kw)
+        with tempfile.TemporaryDirectory() as d,patch.dict(campaign.os.environ,
+                {"COLAB_FREE_CONFIRMED":"true","COLAB_REAL_TRAINING_CONFIRMED":"true"}), \
+             patch.object(campaign,"safe_extract",side_effect=extract), \
+             patch.object(campaign,"restore_input",return_value=identity), \
+             patch.object(campaign,"verified_rows"),patch.object(campaign,"cv_clips",return_value=[None]), \
+             patch.object(q,"prepare_features",return_value=(examples,{"clips":4,"audio_hours":.1})), \
+             patch.object(campaign,"score",side_effect=[metrics(90.),metrics(85.),metrics(80.)]):
+            root=Path(d)/"one";root.mkdir()
+            r=campaign.run(store,args,root)
+            self.assertEqual(r["completed_epochs"],4)
+            self.assertIn("quality-test-002.zip",store.files)
+            self.assertIn("quality-test-004.zip",store.files)
+            root=Path(d)/"duplicate";root.mkdir()
+            with self.assertRaises(c.Refused):
+                campaign.run(store,args,root)
+            args.start_epoch=4;args.target_epochs=6
+            root=Path(d)/"two";root.mkdir()
+            r=campaign.run(store,args,root)
+            self.assertEqual(r["completed_epochs"],6)
+            self.assertEqual(r["best_epoch"],6)
+            self.assertIn("quality-test-006.zip",store.files)
+
+
+if __name__=="__main__":
+    unittest.main()

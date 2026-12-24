@@ -144,3 +144,115 @@ notebook status without logging notebook names, content or page tokens.
 Kaggle CLI can prepend a pagination token to CSV/JSON; the parser now
 handles this and refuses to infer absence from a denied status unless the
 entire owned inventory and an existing readable notebook are confirmed.
+
+## Real Colab + Kaggle infrastructure round (2026-12-24)
+
+The bounded CPU comparison completed successfully ([Actions run
+51510770477](https://github.com/marcell93/VoxBridge/actions/runs/51510770477)).
+The two independently verified contributions were merged, read back from
+private storage, and the created Colab runtime was deleted. The transport
+source was 64,061 bytes. Only aggregate research measurements are recorded
+here; no audio, transcript, private checkpoint, or credentials are published.
+
+| Metric | Result |
+| --- | ---: |
+| Train clips | 651 (326 + 325) |
+| Train audio hours | 1.00076 |
+| Colab / Kaggle effective training seconds | 47.60 / 43.52 |
+| End-to-end distributed seconds | 322.54 |
+| Estimated overlap | 0 s |
+| Single-CPU control training seconds | 39.53 |
+| Combined / single-CPU WER | 100% / 100% |
+| Combined nonempty dev outputs | 0 / 266 |
+| Combined p95 computation | 37.73 ms |
+
+This is a successful infrastructure proof, not a speed or recognition
+improvement. The original two-epoch recipe remains reproducible; it is
+not promoted.
+
+## Coverage-v2 quality campaign and bounded continuation
+
+**Research hypothesis, not a new production model version.** The
+`ctc-coverage-v2` recipe uses causal 20 ms frame sampling (the 25 ms
+analysis window is unchanged), a deterministic lower initial blank bias,
+a bounded nonblank occupancy penalty, and a two-epoch weak monotonic
+alignment warmup. The unmodified CTC label sequence remains the target;
+greedy streaming decoding is unchanged in principle and does not force
+tokens or mask blank. The warmup alignment is approximate, not ground
+truth. Only real held-out dev scoring can show whether this helps.
+
+The first pilot is 16 epochs or a 20-minute training budget, whichever
+comes first. It runs on a CPU in GitHub Actions before consuming more
+limited Colab/Kaggle sessions. Every complete epoch has an atomic local
+model/optimizer snapshot; every four epochs (and at a normal budget stop)
+an evaluated checkpoint is stored under its immutable epoch identity in the
+dedicated private Drive folder and read back. If the job is abruptly
+interrupted, resume from the last **durably saved** block, not the discarded
+partial epoch. Resume preserves the optimizer, epoch, deterministic shuffle
+and exact recipe/data identity. The source, feature extractor, corpus,
+and validation split are fingerprinted. No training text or weights are
+logged or published. Aggregate WER, nonempty coverage, critical word
+mismatches and computation/streaming latency are logged.
+
+- Owner label `quality-pilot`: initial bounded session.
+- Owner label `quality-resume`: discover the newest private epoch and
+  resume from it, never overwrite an existing result.
+- Owner label `quality-plan`: read-only dataset/checkpoint availability.
+- Repository variables: `QUALITY_CAMPAIGN`, `QUALITY_STAGE` (1h, 4h, 8h,
+  full), `QUALITY_TARGET_EPOCHS` (1–200),
+  `QUALITY_BUDGET_MINUTES` (5–90; default 20).
+- The optional daily schedule operates only after the workflow is on the
+  default branch, in a public repository, with explicit
+  `QUALITY_DAILY_TRAIN_ENABLED=true` and existing free-research
+  confirmations. It is off by default. It does not retry a recorded
+  failed attempt, skip a missing dataset, or run indefinitely. It pauses
+  for review at the dev target, the epoch cap, or a measured plateau
+  after warmup. A private repository must use owner-reviewed/manual runs
+  within its own Actions allowance.
+- Stages need their own verified private Common Voice train/dev input; use
+  the existing `colab-remote-bootstrap` and private Kaggle bootstrap for
+  the selected stage. A stage change is a new experiment, not a resume
+  with different data. No YouTube or private conversation audio is fetched.
+- A research candidate must have at least 95% nonempty dev outputs
+  and WER below 100%. To mark a candidate as better than another
+  eligible candidate, require at least 0.1 percentage points WER improvement,
+  no lower coverage, and no increase in critical lexical mismatches.
+  These are research gates, **not release approval**. Independent
+  speaker/device holdout, streaming conversation testing and licensing
+  review are still required before versioning or deployment.
+
+### Federated continuation of the new recipe
+
+The owner-reviewed `colab-federated-quality` label selects the new
+recipe/campaign and eight local epochs by default; it refuses to start
+unless the chosen private serial-pilot checkpoint passes measured WER and
+coverage gates on the same exact stage and validation split. Its first
+round uses the common deterministic initialization. Train data is split
+by verified clip identity, no dev/test training. It queues Kaggle first,
+waits for the provider to report running, then provisions a single
+eligible free Colab CPU. This aims to overlap actual training, without
+assuming queue/transfer time is training. The receipt still measures
+clock-derived overlap and elapsed time; the coordinator runs a matched
+serial control.
+
+For subsequent rounds, a tentative merged checkpoint may be explicitly
+rounded to IEEE float16 and expanded back to float32. The full and rounded
+models are separately evaluated; compact transport is permitted only if
+WER is not worse by more than 0.1 percentage points and coverage and
+critical errors do not regress. A compact parent is verified as **exactly
+representable** and its expanded float32 fingerprint must match on both
+providers; no silent lossy reconstruction. Training itself remains
+float32. This research option limits round-two notebook source size; if
+the compact gate fails, preserve the full checkpoint and stop before
+provisioning the next round. No private dataset publishing workaround.
+
+The federated workflow recognizes
+`COLAB_FEDERATED_STAGE`, `COLAB_FEDERATED_EPOCHS`,
+`COLAB_FEDERATED_QUALITY_CAMPAIGN`, and
+`COLAB_FEDERATED_QUALITY_EPOCH` (selected pilot checkpoint, default 16).
+The existing owner-only round/attempt markers and free-plan/API eligibility
+checks are retained. The synchronous Colab RPC is still bounded to one
+short worker segment; hours of training require successive reviewed
+rounds or bounded quality sessions, not a long uninterruptible RPC.
+GPU experiments remain separately opt-in and require their own validation.
+No guarantee of provider quota availability or conversational readiness.
