@@ -102,19 +102,38 @@ class SchedulingTests(unittest.TestCase):
         def fake(refs):
             def cli(*a):
                 if a[:2] == ("kernels", "status"):
+                    if a[2] == "owner/another":
+                        return subprocess.CompletedProcess(a,0,'owner/another has status "complete"',"")
                     return subprocess.CompletedProcess(a,1,"","403 Forbidden")
                 if a[:2] == ("kernels", "list"):
                     return subprocess.CompletedProcess(a,0,refs,"")
                 raise AssertionError(a)
             return cli
-        self.assertEqual(status("owner/k",fake("No kernels found")),"missing")
-        self.assertEqual(status("owner/k",fake("Kernels not found")),"missing")
+        for empty in ("No kernels found", "Kernels not found", "Not found"):
+            with self.assertRaises(RuntimeError):
+                status("owner/k",fake(empty))
         self.assertEqual(status("owner/k",fake("ref,title\nowner/another,Another")),"missing")
         self.assertEqual(status("owner/k",fake("ref,title\nhttps://www.kaggle.com/code/owner/another,Another")),"missing")
         with self.assertRaises(RuntimeError):
             status("owner/k",fake("ref,title\nowner/k,Existing"))
         with self.assertRaises(RuntimeError):
             status("owner/k",fake("ref,title\nsomeone/other,Wrong owner"))
+        def paged(*a):
+            if a[:2] == ("kernels","status"):
+                if a[2] == "owner/another":
+                    return subprocess.CompletedProcess(a,0,'owner/another has status "complete"',"")
+                return subprocess.CompletedProcess(a,1,"","403 Forbidden")
+            if "--page-token" in a:
+                self.assertEqual(a[-1],"opaque-token")
+                return subprocess.CompletedProcess(a,0,"Not found","")
+            return subprocess.CompletedProcess(a,0,"Next Page Token = opaque-token\nref,title\nowner/another,Another","")
+        self.assertEqual(status("owner/k",paged),"missing")
+        def denied(*a):
+            if a[:2] == ("kernels","status"):
+                return subprocess.CompletedProcess(a,1,"","403 Forbidden")
+            return subprocess.CompletedProcess(a,0,"ref,title\nowner/another,Another","")
+        with self.assertRaises(RuntimeError):
+            status("owner/k",denied)
 
     def test_initial_daily_limit_and_busy(self):
         missing={"a":"missing","b":"missing"}
@@ -190,3 +209,4 @@ class WorkerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 40
     env:
       MODE: ${{ inputs.mode || (github.event.label.name == 'colab-federated-kaggle' && 'kaggle') || 'local' }}
-      CAMPAIGN: ${{ vars.COLAB_FEDERATED_CAMPAIGN || 'fedavg-v1' }}
+      CAMPAIGN: ${{ vars.COLAB_FEDERATED_CAMPAIGN || ((inputs.mode == 'kaggle' || github.event.label.name == 'colab-federated-kaggle') && 'fedavg-kaggle-v1') || 'fedavg-v1' }}
       SEQUENCE: ${{ vars.COLAB_FEDERATED_SEQUENCE || '1' }}
       KAGGLE_OWNER: ${{ vars.KAGGLE_OWNER || 'marcellcalero' }}
       KAGGLE_TRAINING_ENABLED: ${{ vars.KAGGLE_TRAINING_ENABLED }}

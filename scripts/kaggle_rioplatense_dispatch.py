@@ -67,41 +67,60 @@ def safe_diagnostic(result):
 
 
 def absent_from_inventory(ref, cli):
-    """A status endpoint can deny access to a not-yet-created private kernel.
+    """Require complete authenticated owned inventory; 403 is not absence.
 
-    Require a successful authenticated inventory instead of assuming a 403
-    means absence. Search only owned notebooks and paginate; unknown response
-    shapes or an existing ref always fail closed.
+    Kaggle CLI 2.2 prints a next-page token before its CSV header. Follow its
+    opaque token without logging it. Validate a readable existing notebook
+    before treating a 403 on an unknown target as a missing notebook.
     """
+    import csv
     page_size = 100
     owner = ref.split("/", 1)[0]
+    seen, tokens = set(), set()
+    token = None
     for page in range(1, 21):
-        result = cli("kernels", "list", "--mine", "--csv", "--page-size", page_size, "-p", page)
+        flags = ["--page-token", token] if token else ["-p", page]
+        result = cli("kernels", "list", "--mine", "--csv", "--page-size", page_size, *flags)
         if result.returncode:
             safe_diagnostic(result)
             return False
-        output = result.stdout.strip()
-        if (re.fullmatch(r"(?i)no (?:kernels|notebooks|results) (?:were )?found\.?", output) or
-                (len(output.splitlines()) == 1 and re.search(r"(?i)\bnot found\b", output)
-                 and not re.search(r"(?i)auth|permission|forbidden|error|https?://|[/\\]", output))):
-            # The current CLI uses "Kernels not found" for an empty,
-            # successful owned inventory, not an HTTP error.
-            return True
-        rows = list(csv.reader(io.StringIO(output)))
-        if not rows or not rows[0] or rows[0][0].strip().lower() != "ref":
-            safe_diagnostic(result)
+        lines = result.stdout.strip().splitlines()
+        token = None
+        if lines and lines[0].startswith("Next Page Token = "):
+            token = lines.pop(0).split(" = ", 1)[1].strip()
+            if (not token or len(token) > 4096 or any(c.isspace() for c in token)
+                    or token in tokens):
+                return False
+            tokens.add(token)
+        output = "\n".join(lines).strip()
+        if (re.fullmatch(r"(?i)no (?:kernels|notebooks|results) (?:were )?found\.?", output)
+                or re.fullmatch(r"(?i)not found\.?", output)):
+            refs = []
+        else:
+            rows = list(csv.reader(io.StringIO(output)))
+            if not rows or not rows[0] or rows[0][0].strip().lower() != "ref":
+                safe_diagnostic(result)
+                return False
+            refs = [re.sub(r"^https://(?:www\.)?kaggle\.com/code/", "", row[0].strip()).rstrip("/")
+                    for row in rows[1:] if row]
+        if (any(not re.fullmatch(re.escape(owner) + r"/[a-z0-9][a-z0-9_-]*", v, re.I) for v in refs)
+                or ref in refs or seen.intersection(refs) or len(set(refs)) != len(refs)):
             return False
-        refs = [re.sub(r"^https://(?:www\.)?kaggle\.com/code/", "", row[0].strip()).rstrip("/")
-                for row in rows[1:] if row]
-        if any(not v.startswith(owner + "/") for v in refs) or ref in refs:
-            owners = sorted({v.split("/", 1)[0] for v in refs
-                             if re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", v, re.I)})
-            print(json.dumps({"owned_inventory_target_present": ref in refs,
-                              "unexpected_owner": any(not v.startswith(owner + "/") for v in refs),
-                              "inventory_owners": owners, "inventory_count": len(refs)}))
+        seen.update(refs)
+        if token:
+            continue
+        if len(refs) == page_size:
+            continue
+        # If inventory is empty, an authenticated successful list is still
+        # insufficient evidence that the credential has notebook-read access.
+        if not seen:
             return False
-        if len(refs) < page_size:
-            return True
+        for existing in sorted(seen)[:5]:
+            check = cli("kernels", "status", existing)
+            match = re.search(r'(?i)has status\s*["\']?(?:KernelWorkerStatus\.)?([a-z_]+)', check.stdout)
+            if not check.returncode and match and match.group(1).lower() in ACTIVE | FAILED | {SUCCESS}:
+                return True
+        return False
     return False
 
 
@@ -270,3 +289,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

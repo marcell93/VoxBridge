@@ -76,7 +76,7 @@ and provider rejections remain authoritative; there are no automatic
 retries, keep-alives, account switching, multiple Colab VMs, or paid GPU
 requests. Only the exact Colab VM created for the round is deleted.
 
-Set `COLAB_FEDERATED_CAMPAIGN` (default `fedavg-v1`) and
+Set `COLAB_FEDERATED_CAMPAIGN` (default `fedavg-v1` for local proof or `fedavg-kaggle-v1` for independent Kaggle comparison) and
 `COLAB_FEDERATED_SEQUENCE` (default 1, maximum four reviewed rounds).
 For a subsequent round, increment the sequence only after reviewing the
 previous summary and confirmed private checkpoint. If provider state is
@@ -97,3 +97,39 @@ was tested. Both providers must pass their own real round before claiming
 Colab + Kaggle parallel training. The scratch model's earlier single-worker
 development WER was 100% with blank output; distribution alone will not
 solve this modeling problem or reduce inference latency.
+
+## Real round 1: Colab + GitHub CPU (2026-12-23)
+
+[Actions run 51473760461](https://github.com/marcell93/VoxBridge/actions/runs/51473760461)
+passed its seven tests and the bounded real training round. Both workers
+used the same global initialization; the private global checkpoint was
+stored and read back successfully, and Colab runtime deletion was confirmed.
+
+| Metric | Result |
+| --- | ---: |
+| Feasible train clips (Colab / GitHub) | 326 / 325 |
+| Audio hours (Colab / GitHub) | 0.4923 / 0.5085 |
+| Training seconds (Colab / GitHub) | 61.94 / 14.42 |
+| Estimated training overlap | 6.76 s |
+| Total distributed phase including provisioning and transfer | 103.33 s |
+| Single-GitHub CPU control, two epochs | 27.12 s |
+| Random parent dev WER | 115.08% |
+| FedAvg dev WER | 100% |
+| Serial control dev WER | 100% |
+| Valid nonempty dev outputs, FedAvg / serial | 0/266 / 0/266 |
+| FedAvg p95 compute time | 35.36 ms |
+
+The overlap is approximate and hardware differs. This small experiment
+demonstrates end-to-end federation, **not acceleration**: the distributed
+phase was slower than the single-CPU training-only control. Moreover,
+greedy CTC decoding collapsed to blanks for both candidates; WER and
+inference compute are not evidence of conversational readiness. No
+deployment or model promotion. The next research priority is to fix CTC
+blank collapse and measure quality on larger data before scaling.
+
+The owner also created a private empty Kaggle notebook. A new read-only
+probe (label `kaggle-access-check`) checks owned inventory and existing
+notebook status without logging notebook names, content or page tokens.
+Kaggle CLI can prepend a pagination token to CSV/JSON; the parser now
+handles this and refuses to infer absence from a denied status unless the
+entire owned inventory and an existing readable notebook are confirmed.

@@ -21,8 +21,25 @@ def normalize(value):
     return value if REF.fullmatch(value) else None
 
 
+def strip_pagination(output):
+    """Kaggle CLI prints a pagination token before CSV/JSON. Never log it."""
+    lines = output.splitlines()
+    if lines and lines[0].startswith("Next Page Token = "):
+        token = lines.pop(0).split(" = ", 1)[1].strip()
+        if not token or len(token) > 4096 or any(c.isspace() for c in token):
+            raise ValueError("Malformed page token")
+        return "\n".join(lines).strip(), token
+    return output.strip(), None
+
+
 def inventory(output, fmt, owner):
     """Find only exact owned refs; don't trust a successful exit as full inventory."""
+    try:
+        output, _ = strip_pagination(output)
+    except ValueError:
+        return None
+    if output.lower() == "not found":
+        return []
     if fmt == "json":
         try:
             rows = json.loads(output)

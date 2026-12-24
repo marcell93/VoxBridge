@@ -12,6 +12,8 @@ class AccessProbeTests(unittest.TestCase):
     def test_inventory_requires_owned_refs(self):
         self.assertEqual(inventory('ref,title\nowner/book,Private\n','csv','owner'),['owner/book'])
         self.assertEqual(inventory('[{"ref":"owner/book"}]','json','owner'),['owner/book'])
+        self.assertEqual(inventory('Next Page Token = opaque\nref,title\nowner/book,Private\n','csv','owner'),['owner/book'])
+        self.assertEqual(inventory('Next Page Token = opaque\n[{"ref":"owner/book"}]','json','owner'),['owner/book'])
         self.assertIsNone(inventory('ref,title\nother/book,Private\n','csv','owner'))
         self.assertIsNone(inventory('403 Permission denied','csv','owner'))
 
