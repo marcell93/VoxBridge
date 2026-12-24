@@ -30,6 +30,7 @@ import rioplatense_quality as quality
 import rioplatense_quality_v3 as quality3
 import colab_runtime_smoke as runtime_api
 from kaggle_rioplatense_data import STAGES
+from quality_campaign import checkpoint_name, CHECKPOINT_LIMIT, federated_pilot_failures
 
 MODULES = ("rioplatense_quality_v3", "rioplatense_quality", "rioplatense_federated", "colab_remote_worker", "colab_transfer",
            "colab_runtime_smoke", "kaggle_rioplatense_data", "rioplatense_drive",
@@ -298,22 +299,17 @@ def validate_retry_config(store, root, original, config):
 
 
 def verify_quality_pilot(store,root,args,identity):
-    from quality_campaign import checkpoint_name, CHECKPOINT_LIMIT
     archive=root/"quality-proof.zip"
     store.get(checkpoint_name(args.quality_campaign,args.quality_epoch),archive)
     safe_extract(archive,root/"quality-proof",limit=CHECKPOINT_LIMIT)
     rec=json.loads((root/"quality-proof/summary.json").read_text())
-    settings=rec["settings"]
-    if (rec["epoch"]!=args.quality_epoch or settings["campaign"]!=args.quality_campaign
-            or settings["recipe"]!=args.recipe or settings["recipe_sha256"]!=digest(Path(fed.quality_recipe(args.recipe).__file__))
-            or settings["stage"]!=args.stage or settings["dev_sha256"]!=identity["dev_sha256"]
-            or settings["stage_sha256"]!=identity["stage_sha256"]
-            or digest(root/"quality-proof/training.pt")!=rec["checkpoint_sha256"]
-            or rec["not_a_deployment_approval"] is not True
-            or rec["history"][-1]["epoch"]!=args.quality_epoch
-            or not quality.research_eligible(rec["history"][-1]["dev"])
-            or rec["history"][-1]["dev"]["wer_pct"]>95.):
-        raise Refused("Measured quality pilot has not passed coverage and WER gates")
+    checkpoint_sha256=digest(root/"quality-proof/training.pt")
+    failures=federated_pilot_failures(rec,epoch=args.quality_epoch,campaign=args.quality_campaign,
+            recipe=args.recipe,identity=identity,checkpoint_sha256=checkpoint_sha256)
+    if failures:
+        raise Refused(
+            "Measured quality pilot has not passed coverage and WER gates for "
+            f"{args.quality_campaign} epoch {args.quality_epoch}: " + "; ".join(failures))
 
 def run(store, args, root):
     if os.environ.get("COLAB_FREE_CONFIRMED") != "true" or os.environ.get("COLAB_REAL_TRAINING_CONFIRMED") != "true":
@@ -408,6 +404,9 @@ def run(store, args, root):
     (clean/"summary.json").write_text(json.dumps(summary,allow_nan=False,sort_keys=True))
     make_zip(clean, root/"aggregate.zip")
     store.put(name,root/"aggregate.zip")
+    gate = fed.quality_recipe(args.recipe) if args.recipe != "legacy" else quality
+    candidate = dev["candidate"]
+    round_eligible = gate.research_eligible(candidate) and candidate["wer_pct"] <= 95.
     # Aggregate metrics only, no file IDs, transcripts or model weights.
     return {"campaign":args.campaign,"round":args.sequence,"providers":providers,
             "shard_clips":[ra["counts"]["clips"],rb["counts"]["clips"]],
@@ -418,7 +417,7 @@ def run(store, args, root):
             "serial_training_seconds":serial_seconds,"serial_dev":control,"dev":dev,
             "recipe":args.recipe,"stage":args.stage,"epochs":args.epochs,
             "compact_transport_validated":compact_valid,
-            "research_eligible":quality.research_eligible(dev["candidate"]) and dev["candidate"]["wer_pct"]<=95.,
+            "research_eligible":round_eligible,
             "private_global_readback":True,"runtime_cleanup":lifecycle["cleanup"],
             "not_a_deployment_approval":True}
 

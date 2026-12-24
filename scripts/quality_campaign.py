@@ -40,6 +40,92 @@ def recipe_for(args):
     return q3 if getattr(args,"recipe",q.RECIPE)==q3.RECIPE else q
 
 
+def recipe_module(recipe):
+    if recipe == q3.RECIPE:
+        return q3
+    if recipe == q.RECIPE:
+        return q
+    raise ValueError(f"Unknown quality recipe: {recipe}")
+
+
+def federated_pilot_dev(rec):
+    if not rec.get("history"):
+        raise ValueError("Quality receipt has no dev history")
+    return rec["history"][-1]["dev"]
+
+
+def federated_pilot_failures(rec, *, epoch, campaign, recipe, identity, checkpoint_sha256):
+    """Identity + research gates required before non-legacy federated rounds."""
+    mod = recipe_module(recipe)
+    settings = rec["settings"]
+    failures = []
+    if rec.get("not_a_deployment_approval") is not True:
+        failures.append("not_a_deployment_approval missing")
+    if rec.get("epoch") != epoch:
+        failures.append(f"receipt epoch {rec.get('epoch')} != required {epoch}")
+    if settings.get("campaign") != campaign:
+        failures.append(f"campaign {settings.get('campaign')!r} != {campaign!r}")
+    if settings.get("recipe") != recipe:
+        failures.append(f"recipe {settings.get('recipe')!r} != {recipe!r}")
+    expected_recipe = digest(Path(mod.__file__))
+    if settings.get("recipe_sha256") != expected_recipe:
+        failures.append("recipe_sha256 mismatch")
+    if settings.get("stage") != identity["stage"]:
+        failures.append("stage mismatch")
+    if settings.get("dev_sha256") != identity["dev_sha256"]:
+        failures.append("dev_sha256 mismatch")
+    if settings.get("stage_sha256") != identity["stage_sha256"]:
+        failures.append("stage_sha256 mismatch")
+    if rec.get("checkpoint_sha256") != checkpoint_sha256:
+        failures.append("checkpoint_sha256 mismatch")
+    if not rec.get("history") or rec["history"][-1].get("epoch") != epoch:
+        failures.append("history tail epoch mismatch")
+    dev = federated_pilot_dev(rec)
+    if not mod.metrics_valid(dev):
+        failures.append("invalid dev metrics")
+    elif not mod.research_eligible(dev) or dev["wer_pct"] > 95.0:
+        failures.append(
+            f"WER {dev['wer_pct']:.2f}% (need <=95) and coverage "
+            f"{dev['nonempty']}/{dev['n']} (need >=95% nonempty)"
+        )
+    return failures
+
+
+def pilot_federated_gate(store, campaign, epoch, recipe, stage=None):
+    name = checkpoint_name(campaign, epoch)
+    if not store.find(name):
+        return {"epoch": epoch, "present": False, "passes_federated_gate": False}
+    with tempfile.TemporaryDirectory(prefix="voxbridge-pilot-gate-") as tmp:
+        root = Path(tmp)
+        archive = root / "pilot.zip"
+        store.get(name, archive)
+        folder = root / "pilot"
+        safe_extract(archive, folder, limit=CHECKPOINT_LIMIT)
+        if {p.name for p in folder.iterdir()} != {"summary.json", "training.pt"}:
+            return {"epoch": epoch, "present": True, "passes_federated_gate": False,
+                    "reason": "unexpected checkpoint contents"}
+        rec = json.loads((folder / "summary.json").read_text())
+        settings = rec["settings"]
+        if settings.get("campaign") != campaign or settings.get("recipe") != recipe:
+            return {"epoch": epoch, "present": True, "passes_federated_gate": False,
+                    "failures": ["checkpoint campaign/recipe does not match plan"]}
+        if stage is not None and settings.get("stage") != stage:
+            return {"epoch": epoch, "present": True, "passes_federated_gate": False,
+                    "failures": [f"checkpoint stage {settings.get('stage')!r} != {stage!r}"]}
+        identity = {"stage": settings["stage"], "dev_sha256": settings["dev_sha256"],
+                    "stage_sha256": settings["stage_sha256"]}
+        failures = federated_pilot_failures(
+            rec, epoch=epoch, campaign=campaign, recipe=recipe, identity=identity,
+            checkpoint_sha256=digest(folder / "training.pt"))
+        dev = federated_pilot_dev(rec)
+        mod = recipe_module(recipe)
+        return {"epoch": epoch, "present": True, "wer_pct": dev.get("wer_pct"),
+                "nonempty": dev.get("nonempty"), "n": dev.get("n"),
+                "research_eligible": mod.research_eligible(dev) if mod.metrics_valid(dev) else False,
+                "passes_federated_gate": not failures,
+                "failures": failures}
+
+
 def settings(args,identity):
     q=recipe_for(args)
     # Source revision is recorded in receipts, not the optimizer identity:
@@ -179,7 +265,7 @@ def run(store,args,root):
     verify_reference_dev(store,root,args,config)
     configure_cpu(fed.THREADS)
     torch.set_num_threads(fed.THREADS)
-    model=fed.model_for(q.initialize(fed.initial()))
+    model=fed.model_for(fed.initial(q.RECIPE))
     opt=torch.optim.AdamW(model.parameters(),lr=q.LR)
     losses,history,best=load_previous(store,root,args,model,opt,config)
     examples,counts=q.prepare_features(root/"data"/"manifests"/f"train-{args.stage}.jsonl")
@@ -270,10 +356,14 @@ def choose_latest(store,campaign,target):
 def available_plan(store,args):
     latest=choose_latest(store,args.campaign,args.target_epochs)
     available={s:bool(store.find(f"input-{s}.zip")) for s in STAGES}
-    return {"stage":args.stage,"input_available":available[args.stage],"available_stages":available,
+    pilot_epoch=min(16,args.target_epochs)
+    pilot=pilot_federated_gate(store,args.campaign,pilot_epoch,args.recipe,args.stage)
+    return {"stage":args.stage,"recipe":args.recipe,"campaign":args.campaign,
+            "input_available":available[args.stage],"available_stages":available,
             "latest_checkpoint_epoch":latest,
             "latest_attempt_exists":bool(store.find(checkpoint_name(args.campaign,latest,"quality-attempt"))),
             "target_epochs":args.target_epochs,"budget_minutes":args.budget_minutes,
+            "federated_pilot_checkpoint_epoch":pilot_epoch,"federated_pilot_gate":pilot,
             "read_only":True}
 
 def main():

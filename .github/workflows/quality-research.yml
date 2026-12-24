@@ -19,6 +19,19 @@ on:
         type: choice
         options: [plan, run]
         default: plan
+      recipe:
+        description: Quality recipe (manual dispatch defaults to alignment v3)
+        type: choice
+        options: [ctc-alignment-v3, ctc-coverage-v2]
+        default: ctc-alignment-v3
+      campaign:
+        description: Immutable private campaign name
+        type: string
+        default: ctc-alignment-v3
+      target_epochs:
+        description: Epoch ceiling (auto-resume uses latest verified checkpoint)
+        type: string
+        default: '48'
   schedule:
     - cron: '17 7 * * *'
 permissions:
@@ -57,9 +70,9 @@ jobs:
     env:
       MODE: ${{ inputs.mode || (github.event.label.name == 'quality-plan' && 'plan') || 'run' }}
       STAGE: ${{ vars.QUALITY_STAGE || '1h' }}
-      RECIPE: ${{ (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && 'ctc-alignment-v3') || vars.QUALITY_RECIPE || 'ctc-coverage-v2' }}
-      CAMPAIGN: ${{ (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && (vars.QUALITY_V3_CAMPAIGN || 'ctc-alignment-v3')) || vars.QUALITY_CAMPAIGN || 'ctc-coverage-v2' }}
-      TARGET_EPOCHS: ${{ vars.QUALITY_TARGET_EPOCHS || (((github.event.label.name == 'quality-resume' || github.event.label.name == 'quality-resume-v3') || github.event_name == 'schedule') && '48') || '16' }}
+      RECIPE: ${{ (github.event_name == 'workflow_dispatch' && inputs.recipe) || (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && 'ctc-alignment-v3') || vars.QUALITY_RECIPE || 'ctc-coverage-v2' }}
+      CAMPAIGN: ${{ (github.event_name == 'workflow_dispatch' && inputs.campaign) || (contains(fromJSON('["quality-pilot-v3","quality-resume-v3"]'), github.event.label.name) && (vars.QUALITY_V3_CAMPAIGN || 'ctc-alignment-v3')) || vars.QUALITY_CAMPAIGN || 'ctc-coverage-v2' }}
+      TARGET_EPOCHS: ${{ (github.event_name == 'workflow_dispatch' && inputs.target_epochs) || vars.QUALITY_TARGET_EPOCHS || (((github.event.label.name == 'quality-resume' || github.event.label.name == 'quality-resume-v3') || github.event_name == 'schedule') && '48') || '16' }}
       BUDGET_MINUTES: ${{ vars.QUALITY_BUDGET_MINUTES || '20' }}
       AUTO_RESUME: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event.label.name == 'quality-resume' || github.event.label.name == 'quality-resume-v3') }}
     steps:

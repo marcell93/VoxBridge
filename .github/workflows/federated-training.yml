@@ -76,6 +76,27 @@ jobs:
       - name: Install official Kaggle CLI (only for Kaggle mode)
         if: env.MODE == 'kaggle'
         run: python -m pip install 'kaggle==2.2.6' 'six==1.17.0'
+      - name: Read-only federated quality pilot gate
+        if: env.RECIPE != 'legacy'
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+        run: |
+          set -euo pipefail
+          plan="$(python scripts/quality_campaign.py --mode plan --recipe "$RECIPE" --stage "$STAGE" \
+            --campaign "$QUALITY_CAMPAIGN" --target-epochs "$QUALITY_EPOCH" --commit "$(git rev-parse HEAD)")"
+          echo "$plan"
+          PLAN="$plan" python - <<'PY'
+          import json, os, sys
+          line = next(l for l in os.environ["PLAN"].splitlines() if l.startswith("VOXBRIDGE_QUALITY_PLAN:"))
+          plan = json.loads(line.split(":", 1)[1])
+          gate = plan["federated_pilot_gate"]
+          if gate.get("passes_federated_gate"):
+              sys.exit(0)
+          detail = (gate.get("failures") or [gate.get("reason", "checkpoint missing")])[0]
+          raise SystemExit(f"Federated gate blocked at epoch {gate.get('epoch')}: {detail}")
+          PY
       - name: Real bounded Colab + GitHub runner round
         if: env.MODE == 'local'
         env:

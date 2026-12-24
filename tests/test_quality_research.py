@@ -18,6 +18,7 @@ import rioplatense_federated as f
 import quality_campaign as campaign
 import colab_federated_round as c
 import kaggle_stage_publish as kp
+from colab_remote_worker import make_zip
 
 
 def metrics(wer=80., nonempty=10, critical=2):
@@ -183,11 +184,52 @@ class QualityTests(unittest.TestCase):
             def find(self,name): return name in self.files
         st=Store(["quality-test-004.zip","quality-test-008.zip","storage-proof-v1.zip","input-1h.zip"])
         self.assertEqual(campaign.choose_latest(st,"test",16),8)
-        a=SimpleNamespace(campaign="test",stage="1h",target_epochs=16,budget_minutes=20)
+        a=SimpleNamespace(campaign="test",recipe=v3.RECIPE,stage="1h",target_epochs=16,budget_minutes=20)
         plan=campaign.available_plan(st,a)
         self.assertEqual(plan["latest_checkpoint_epoch"],8)
+        self.assertFalse(plan["federated_pilot_gate"]["present"])
         self.assertTrue(plan["read_only"])
         self.assertTrue(plan["input_available"])
+
+    def test_federated_pilot_gate_and_verify_quality_pilot(self):
+        from colab_transfer import digest
+        identity={"stage":"1h","stage_sha256":"a"*64,"dev_sha256":"b"*64}
+        settings={"recipe":v3.RECIPE,"recipe_sha256":digest(Path(v3.__file__)),
+                  "acoustic_code_sha256":"c"*64,"stage":"1h","stage_sha256":identity["stage_sha256"],
+                  "dev_sha256":identity["dev_sha256"],"campaign":"ctc-alignment-v3",
+                  "hidden":f.HIDDEN,"batch":f.BATCH,"lr":v3.LR}
+        dev_bad={"n":266,"errors":0,"nonempty":266,"wer_pct":99.74,"critical_lexical_mismatches":21,
+                 "compute_ms":{"p95_ms":21.2},"final_within_700ms":266}
+        dev_ok={**dev_bad,"wer_pct":94.9}
+        def receipt(dev, epoch=16):
+            return {"settings":settings,"commit":"d"*40,"epoch":epoch,
+                    "history":[{"epoch":epoch,"dev":dev,"training_seconds":1.,"loss":1.}],
+                    "checkpoint_sha256":None,"best_epoch":epoch,"not_a_deployment_approval":True}
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            folder=root/"checkpoint"
+            folder.mkdir()
+            folder.joinpath("training.pt").write_bytes(b"checkpoint")
+            rec=receipt(dev_bad)
+            rec["checkpoint_sha256"]=digest(folder/"training.pt")
+            folder.joinpath("summary.json").write_text(json.dumps(rec))
+            archive=root/"pilot.zip"
+            make_zip(folder,archive)
+            failures=campaign.federated_pilot_failures(rec,epoch=16,campaign="ctc-alignment-v3",
+                recipe=v3.RECIPE,identity=identity,checkpoint_sha256=rec["checkpoint_sha256"])
+            self.assertTrue(any("WER" in item for item in failures))
+            rec_ok=receipt(dev_ok)
+            rec_ok["checkpoint_sha256"]=rec["checkpoint_sha256"]
+            self.assertEqual(campaign.federated_pilot_failures(rec_ok,epoch=16,campaign="ctc-alignment-v3",
+                recipe=v3.RECIPE,identity=identity,checkpoint_sha256=rec["checkpoint_sha256"]),[])
+            class Store:
+                def get(self,name,dest):
+                    dest.write_bytes(archive.read_bytes())
+            args=SimpleNamespace(quality_campaign="ctc-alignment-v3",quality_epoch=16,recipe=v3.RECIPE,stage="1h")
+            work=root/"work"; work.mkdir()
+            with self.assertRaises(c.Refused) as ctx:
+                c.verify_quality_pilot(Store(),work,args,identity)
+            self.assertIn("99.74",str(ctx.exception))
 
     def test_viterbi_alignment_and_gradient(self):
         rng=np.random.default_rng(7)
