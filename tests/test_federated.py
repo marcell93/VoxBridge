@@ -101,16 +101,87 @@ class FederatedTests(unittest.TestCase):
             self.assertEqual(ref,"owner/voxbridge-fed-test-001")
             self.assertEqual(dataset,"owner/voxbridge-rioplatense-1h")
 
+    def test_attempt_marker_no_automatic_retry(self):
+        class Store:
+            def __init__(self, files):
+                self.files=set(files)
+            def find(self,name):
+                return name in self.files
+        original="fed-attempt-test-001.zip"
+        retry="fed-attempt-reviewed-retry-test-001.zip"
+        complete="federated-test-001.zip"
+        proof="storage-proof-v1.zip"
+        with self.assertRaises(c.Refused):
+            c.select_attempt(Store([proof,original]),"test",1,"kaggle",False)
+        self.assertEqual(c.select_attempt(Store([proof,original]),"test",1,"kaggle",True),(complete,retry,original))
+        for files,mode in (([proof,original,retry],"kaggle"),([proof,original,complete],"kaggle"),
+                           ([proof],"kaggle"),([proof,original],"local")):
+            with self.assertRaises(c.Refused):
+                c.select_attempt(Store(files),"test",1,mode,True)
+
+    def test_retry_matches_original_configuration(self):
+        class Store:
+            def __init__(self, archive):
+                self.archive=archive
+            def get(self,name,destination):
+                destination.write_bytes(self.archive.read_bytes())
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            original={"commit":"a"*40,"round":1,"parent_sha256":"b"*64,"shards":{"a":326,"b":325}}
+            store_dir=root/"proof"
+            store_dir.mkdir()
+            (store_dir/"config.json").write_text(json.dumps(original))
+            archive=root/"proof.zip"
+            make_zip(store_dir,archive)
+            store=Store(archive)
+            for i,(new,valid) in enumerate(((dict(original,commit="c"*40),True),
+                (original,False),(dict(original,commit="c"*40,round=2),False))):
+                case=root/str(i)
+                case.mkdir()
+                if valid:
+                    c.validate_retry_config(store,case,"proof.zip",new)
+                else:
+                    with self.assertRaises(c.Refused):
+                        c.validate_retry_config(store,case,"proof.zip",new)
+
     def test_private_offline_kernel_bundle(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             parent=root/"parent.npz"
-            np.savez(parent,**f.initial())
-            c.build_kernel(root/"kernel",{"round":1},"owner/round","owner/data",parent)
+            weights=f.initial()
+            np.savez(parent,**weights)
+            cfg={"round":1,"parent_sha256":f.fingerprint(weights)}
+            size=c.build_kernel(root/"kernel",cfg,"owner/round","owner/data",parent)
+            print(f"KAGGLE_SOURCE_TEST_BYTES={size}")
+            self.assertLess(size,250_000)
+            self.assertLess(size,c.KAGGLE_SOURCE_LIMIT)
             meta=json.loads((root/"kernel/kernel-metadata.json").read_text())
             self.assertEqual((meta["is_private"],meta["enable_gpu"],meta["enable_internet"]),("true","false","false"))
             self.assertEqual(meta["dataset_sources"],["owner/data"])
-            compile((root/"kernel/kernel.py").read_text(),"kernel.py","exec")
+            source=(root/"kernel/kernel.py").read_text()
+            self.assertIn("PARENT=None", source)
+            self.assertIn("fingerprint(parent)",source)
+            compile(source,"kernel.py","exec")
+            before=list(sys.path)
+            try:
+                with patch.object(f,"run_worker") as worker:
+                    exec(compile(source,"kernel.py","exec"),{})
+                    worker.assert_called_once()
+                    self.assertEqual(f.fingerprint(worker.call_args.args[4]),cfg["parent_sha256"])
+            finally:
+                sys.path[:]=before
+            with self.assertRaises(ValueError):
+                c.build_kernel(root/"bad",dict(cfg,parent_sha256="0"*64),"owner/round","owner/data",parent)
+            changed={k:v.copy() for k,v in weights.items()}
+            key=next(iter(changed))
+            changed[key].flat[0]+=1.
+            np.savez(root/"changed.npz",**changed)
+            with self.assertRaises(ValueError):
+                c.build_kernel(root/"wrong",dict(cfg,parent_sha256=f.fingerprint(changed)),"owner/round","owner/data",root/"changed.npz")
+            with patch.object(c,"KAGGLE_SOURCE_LIMIT",1):
+                with self.assertRaises(c.Refused):
+                    c.build_kernel(root/"oversized",cfg,"owner/round","owner/data",parent)
+            self.assertFalse((root/"oversized").exists())
 
 
 if __name__ == "__main__":

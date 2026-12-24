@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 
 import numpy as np
 
@@ -114,34 +115,59 @@ def kaggle_preflight(owner, config, cli=kaggle.command):
     return ref, dataset
 
 
+# Kaggle notebook source has a documented/community-reported ~1 MB bound.
+# Reserve headroom for encoding/wrappers; fail before provisioning.
+KAGGLE_SOURCE_LIMIT = 900_000
+
+
 def build_kernel(kernel, config, ref, dataset, parent):
-    kernel.mkdir()
-    encoded = {m+".py":base64.b64encode((ROOT/(m+".py")).read_bytes()).decode() for m in MODULES}
-    # Private notebook source carries only bounded global parameters and code,
-    # never credentials, audio, transcripts or held-out test data.
-    checkpoint = base64.b64encode(parent.read_bytes()).decode()
-    source = ("import base64,sys,tempfile\nfrom pathlib import Path\n"
+    template = fed.initial()
+    weights = fed.read_state(parent, template)
+    expected = config["parent_sha256"]
+    if fed.fingerprint(weights) != expected:
+        raise ValueError("Kaggle parent fingerprint mismatch")
+    encoded = {m+".py":base64.b64encode(zlib.compress((ROOT/(m+".py")).read_bytes(),9)).decode() for m in MODULES}
+    # Round 1 uses the same deterministic initializer on each worker.
+    # Do not inline its ~850 kB uncompressed checkpoint unnecessarily.
+    # Later-round parent transport is allowed only if the complete source
+    # fits the conservative cap; otherwise require a separate private handoff.
+    if config["round"] == 1:
+        if fed.fingerprint(template) != expected:
+            raise ValueError("Round 1 parent is not deterministic initialization")
+        checkpoint = None
+    else:
+        checkpoint = base64.b64encode(zlib.compress(parent.read_bytes(),9)).decode()
+    source = ("import base64,sys,tempfile,zlib\nfrom pathlib import Path\n"
               f"FILES={encoded!r}\nCONFIG={config!r}\nPARENT={checkpoint!r}\n"
               "with tempfile.TemporaryDirectory(prefix='voxbridge-fed-') as d:\n"
               "    root=Path(d)\n"
-              "    for name,payload in FILES.items(): (root/name).write_bytes(base64.b64decode(payload))\n"
+              "    for name,payload in FILES.items(): (root/name).write_bytes(zlib.decompress(base64.b64decode(payload)))\n"
               "    sys.path.insert(0,d)\n"
-              "    from rioplatense_federated import initial,read_state,run_worker\n"
-              "    (root/'parent.npz').write_bytes(base64.b64decode(PARENT))\n"
-              "    parent=read_state(root/'parent.npz',initial())\n"
+              "    from rioplatense_federated import initial,read_state,run_worker,fingerprint\n"
+              "    parent=initial()\n"
+              "    if PARENT is not None:\n"
+              "        (root/'parent.npz').write_bytes(zlib.decompress(base64.b64decode(PARENT)))\n"
+              "        parent=read_state(root/'parent.npz',parent)\n"
+              "    if fingerprint(parent)!=CONFIG['parent_sha256']: raise ValueError('Kaggle parent fingerprint mismatch')\n"
               "    run_worker(Path('/kaggle/input'),root,CONFIG,'b',parent,Path('/kaggle/working/update.zip'))\n")
-    if len(source.encode()) > 3*1024**2:
-        raise ValueError("Private notebook source size bound exceeded")
+    size = len(source.encode())
+    if size > KAGGLE_SOURCE_LIMIT:
+        raise Refused("Private Kaggle notebook exceeds safe source bound; use a verified private checkpoint handoff")
+    kernel.mkdir()
     (kernel/"kernel.py").write_text(source)
     (kernel/"kernel-metadata.json").write_text(json.dumps({
         "id":ref,"title":ref.split("/")[1].replace("-"," "),"code_file":"kernel.py",
         "language":"python","kernel_type":"script","is_private":"true","enable_gpu":"false",
         "enable_internet":"false","dataset_sources":[dataset],"competition_sources":[],
         "kernel_sources":[],"model_sources":[]}))
+    return size
 
 
 def kaggle_worker(root, config, ref, dataset, cli=kaggle.command):
-    build_kernel(root/"kernel", config, ref, dataset, root/"parent.npz")
+    # Package was validated before any provisioning. Never rebuild after a
+    # failed submission or attempt a silent retry.
+    if not (root/"kernel/kernel.py").is_file():
+        raise Refused("Kaggle source was not prepared")
     result = cli("kernels", "push", "-p", root/"kernel", "--timeout", 1000)
     if result.returncode:
         kaggle.safe_diagnostic(result)
@@ -193,21 +219,53 @@ def math_isfinite(value):
     return isinstance(value,(int,float)) and np.isfinite(value)
 
 
+def select_attempt(store, campaign, sequence, mode, retry):
+    """No automatic retries. An explicitly authorized Kaggle retry gets its
+    own immutable marker and is allowed only when the original was attempted,
+    there is no completed round, and no retry marker already exists.
+    """
+    name = bundle(campaign, sequence)
+    original = bundle(campaign, sequence, "fed-attempt")
+    retry_marker = bundle(campaign, sequence, "fed-attempt-reviewed-retry")
+    if store.find(name) or not store.find("storage-proof-v1.zip"):
+        raise Refused("Existing completed round or missing storage proof")
+    exists = bool(store.find(original))
+    repeated = bool(store.find(retry_marker))
+    if retry:
+        if mode != "kaggle" or not exists or repeated:
+            raise Refused("Reviewed Kaggle retry needs one original attempt and no previous retry")
+        return name, retry_marker, original
+    if exists or repeated:
+        raise Refused("Existing attempt; no automatic retry")
+    return name, original, None
+
+
+def validate_retry_config(store, root, original, config):
+    """Same exact model/data/shards and round; only transport code may change."""
+    archive = root/"original-attempt.zip"
+    store.get(original,archive)
+    safe_extract(archive,root/"original-attempt",limit=128*1024)
+    previous=json.loads((root/"original-attempt/config.json").read_text())
+    if not COMMIT.fullmatch(previous.get("commit","")) or previous.get("commit")==config["commit"]:
+        raise Refused("Retry requires a different reviewed source revision")
+    if {k:v for k,v in previous.items() if k!="commit"} != {k:v for k,v in config.items() if k!="commit"}:
+        raise Refused("Retry config does not match original experiment")
+
+
 def run(store, args, root):
     if os.environ.get("COLAB_FREE_CONFIRMED") != "true" or os.environ.get("COLAB_REAL_TRAINING_CONFIRMED") != "true":
         raise Refused("Explicit free-only and training confirmations required")
     if not COMMIT.fullmatch(args.commit):
         raise ValueError("Immutable commit required")
-    name = bundle(args.campaign, args.sequence)
-    marker = bundle(args.campaign, args.sequence, "fed-attempt")
-    if store.find(name) or store.find(marker) or not store.find("storage-proof-v1.zip"):
-        raise Refused("Existing round/attempt or missing storage proof; no automatic retry")
+    name, marker, original = select_attempt(store,args.campaign,args.sequence,args.mode,args.retry_after_rejected_submission)
     store.get("input-1h.zip", root/"input.zip")
     safe_extract(root/"input.zip", root/"input")
     identity = restore_input(root/"input", root/"verified", fed.STAGE)
     parent = restore_parent(store, root, args, identity, fed.initial())
     providers = {"a":"colab-cpu", "b":"kaggle-cpu" if args.mode=="kaggle" else "github-cpu"}
     config = fed.plan(root/"verified", identity, args.campaign, args.sequence, args.commit, parent, providers)
+    if original is not None:
+        validate_retry_config(store,root,original,config)
     (root/"config.json").write_text(json.dumps(config, sort_keys=True))
     np.savez(root/"parent.npz", **parent)
     srczip(root/"source.zip")
@@ -215,6 +273,8 @@ def run(store, args, root):
         if not os.environ.get("KAGGLE_API_TOKEN"):
             raise Refused("Kaggle token not configured")
         ref, dataset = kaggle_preflight(args.owner, config)
+        size = build_kernel(root/"kernel",config,ref,dataset,root/"parent.npz")
+        print(json.dumps({"kaggle_source_bytes":size,"source_limit_bytes":KAGGLE_SOURCE_LIMIT}))
     # Fail closed after any attempted provisioning.
     (root/"attempt").mkdir()
     shutil.copy2(root/"config.json", root/"attempt"/"config.json")
@@ -278,6 +338,8 @@ def main():
     p.add_argument("--sequence",type=int,default=1)
     p.add_argument("--owner",default="marcellcalero")
     p.add_argument("--commit",required=True)
+    p.add_argument("--retry-after-rejected-submission",action="store_true",
+                   help="Explicitly owner-reviewed one-time retry; same failed Kaggle round only")
     a = p.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix="voxbridge-fed-") as tmp:

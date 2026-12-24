@@ -68,8 +68,12 @@ Both require `COLAB_FREE_CONFIRMED=true`,
 `input-1h.zip`. The Kaggle mode also requires `KAGGLE_API_TOKEN`, the existing
 private Kaggle dataset and a successful account/status preflight. Disable the
 separate Kaggle schedule before submitting a federated round. A private
-offline Kaggle notebook receives a bounded copy of the global parameters as
-part of its source; never use it for private conversation media. It reads
+offline Kaggle notebook recreates the deterministic round-one global
+parameters and checks their exact fingerprint before training. For later
+rounds, inline compressed parent parameters are allowed only within a
+conservative 900,000-byte total notebook source limit; a larger parent must
+use a separate verified private handoff before provisioning. Never use the
+notebook for private conversation media. It reads
 the independently verified private dataset, and returns only a weights
 archive and receipt. No Kaggle API key is sent to a notebook. Free quotas
 and provider rejections remain authoritative; there are no automatic
@@ -81,7 +85,14 @@ Set `COLAB_FEDERATED_CAMPAIGN` (default `fedavg-v1` for local proof or `fedavg-k
 For a subsequent round, increment the sequence only after reviewing the
 previous summary and confirmed private checkpoint. If provider state is
 ambiguous, inspect it before doing anything else; do not bypass the attempt
-marker using new campaign names. Pause when dev target is reached. If dev
+marker using new campaign names. After a verified rejected submission,
+the owner may explicitly authorize **one** reviewed same-round Kaggle retry
+(label `colab-federated-kaggle-retry` or manual retry input with Kaggle mode).
+Require the original attempt marker, no successful checkpoint, no retry
+marker, the same data/model/shard configuration except the corrected code
+revision, successful read-only provider preflight and no active Colab
+runtime before provisioning. Preserve both immutable attempt markers; do
+not retry an ambiguous, running or successful submission. Pause when dev target is reached. If dev
 WER/coverage stagnate, review the architecture or data before spending more
 free compute. GPU and Moonshine/LoRA federation require their own validation.
 

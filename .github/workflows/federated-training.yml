@@ -10,6 +10,10 @@ on:
         type: choice
         options: [local, kaggle]
         default: local
+      retry_after_rejected_submission:
+        description: One owner-reviewed Kaggle retry only after a verified rejected submission
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -30,7 +34,7 @@ jobs:
     needs: tests
     if: >-
       (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-       contains(fromJSON('["colab-federated-local","colab-federated-kaggle"]'), github.event.label.name) &&
+       contains(fromJSON('["colab-federated-local","colab-federated-kaggle","colab-federated-kaggle-retry"]'), github.event.label.name) &&
        github.event.sender.login == github.repository_owner &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.head.ref == 'research/local-translation-models') ||
@@ -41,11 +45,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      MODE: ${{ inputs.mode || (github.event.label.name == 'colab-federated-kaggle' && 'kaggle') || 'local' }}
-      CAMPAIGN: ${{ vars.COLAB_FEDERATED_CAMPAIGN || ((inputs.mode == 'kaggle' || github.event.label.name == 'colab-federated-kaggle') && 'fedavg-kaggle-v1') || 'fedavg-v1' }}
+      MODE: ${{ inputs.mode || ((github.event.label.name == 'colab-federated-kaggle' || github.event.label.name == 'colab-federated-kaggle-retry') && 'kaggle') || 'local' }}
+      CAMPAIGN: ${{ vars.COLAB_FEDERATED_CAMPAIGN || ((inputs.mode == 'kaggle' || github.event.label.name == 'colab-federated-kaggle' || github.event.label.name == 'colab-federated-kaggle-retry') && 'fedavg-kaggle-v1') || 'fedavg-v1' }}
       SEQUENCE: ${{ vars.COLAB_FEDERATED_SEQUENCE || '1' }}
       KAGGLE_OWNER: ${{ vars.KAGGLE_OWNER || 'marcellcalero' }}
       KAGGLE_TRAINING_ENABLED: ${{ vars.KAGGLE_TRAINING_ENABLED }}
+      REVIEWED_RETRY: ${{ inputs.retry_after_rejected_submission == true || github.event.label.name == 'colab-federated-kaggle-retry' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,5 +85,7 @@ jobs:
           COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
+          retry=()
+          if [[ "$REVIEWED_RETRY" == "true" ]]; then retry+=(--retry-after-rejected-submission); fi
           python scripts/colab_federated_round.py --mode kaggle --campaign "$CAMPAIGN" \
-            --sequence "$SEQUENCE" --owner "$KAGGLE_OWNER" --commit "$(git rev-parse HEAD)"
+            --sequence "$SEQUENCE" --owner "$KAGGLE_OWNER" --commit "$(git rev-parse HEAD)" "${retry[@]}"
