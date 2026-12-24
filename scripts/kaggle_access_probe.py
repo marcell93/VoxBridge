@@ -9,7 +9,7 @@ import json
 import os
 import re
 
-from kaggle_rioplatense_dispatch import command, owned_inventory, status
+from kaggle_rioplatense_dispatch import command, owned_inventory, typed_owned_inventory, status
 
 REF = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}/[a-z0-9][a-z0-9_-]{0,127}", re.I)
 
@@ -121,7 +121,10 @@ def federation_preflight(owner, campaign, sequence, cli=command):
     profile_counts, owner_counts = {}, {}
     unfiltered = owned_inventory(owner, cli, counts=profile_counts)
     filtered = owned_inventory(owner, cli, explicit_owner=True, counts=owner_counts)
+    typed = typed_owned_inventory(owner, cli)
     inventory_report = {"profile_complete":unfiltered is not None,
+                        "typed_code_inventory_complete":typed is not None,
+                        "typed_code_inventory_nonempty":bool(typed),
                         "owner_filtered_complete":filtered is not None,
                         "owner_filtered_nonempty":bool(filtered),
                         "profile_row_types":profile_counts,

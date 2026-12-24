@@ -152,6 +152,31 @@ class SchedulingTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             status("owner/k",inconsistent)
 
+        def typed(*a):
+            if a[:2] == ("kernels","status"):
+                if a[2] == "owner/another":
+                    return subprocess.CompletedProcess(a,0,'owner/another has status "complete"',"")
+                return subprocess.CompletedProcess(a,1,"","403 Forbidden")
+            if "--kernel-type" in a:
+                kind = a[a.index("--kernel-type")+1]
+                self.assertIn("--mine",a)
+                self.assertEqual(a[a.index("--user")+1],"owner")
+                return subprocess.CompletedProcess(a,0,"ref,title\nowner/another,Another" if kind=="notebook" else "Not found","")
+            return subprocess.CompletedProcess(a,0,"ref,title\nowner/another,Another\nnull,Unknown","")
+        self.assertEqual(status("owner/k",typed),"missing")
+        def typed_incomplete(*a):
+            if a[:2] == ("kernels","list") and "--kernel-type" in a and "script" in a:
+                return subprocess.CompletedProcess(a,0,"ref,title\nnull,Unknown","")
+            return typed(*a)
+        with self.assertRaises(RuntimeError):
+            status("owner/k",typed_incomplete)
+        def typed_existing(*a):
+            if a[:2] == ("kernels","list") and "--kernel-type" in a and "script" in a:
+                return subprocess.CompletedProcess(a,0,"ref,title\nowner/k,Existing","")
+            return typed(*a)
+        with self.assertRaises(RuntimeError):
+            status("owner/k",typed_existing)
+
     def test_initial_daily_limit_and_busy(self):
         missing={"a":"missing","b":"missing"}
         self.assertEqual(choose(missing,{},TODAY,allow_initialize=False,max_epochs=60)[1],"needs-explicit-initialization")

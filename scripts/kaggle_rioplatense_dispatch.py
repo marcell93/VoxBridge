@@ -66,15 +66,18 @@ def safe_diagnostic(result):
         print("Kaggle CLI message:", "".join(ch for ch in clean if ch.isprintable())[:300])
 
 
-def owned_inventory(owner, cli, *, explicit_owner=False, observed=None, counts=None):
+def owned_inventory(owner, cli, *, explicit_owner=False, kernel_type=None, observed=None, counts=None):
     """Return a complete verified owned inventory or None; never log handles."""
+    if kernel_type not in (None, "notebook", "script"):
+        raise ValueError("Unknown Kaggle code type")
     page_size = 100
     seen, tokens = set(), set()
     token = None
     for page in range(1, 21):
         flags = ["--page-token", token] if token else ["-p", page]
         owner_flags = ["--user", owner] if explicit_owner else []
-        result = cli("kernels", "list", "--mine", "--csv", "--page-size", page_size, *owner_flags, *flags)
+        type_flags = ["--kernel-type", kernel_type] if kernel_type else []
+        result = cli("kernels", "list", "--mine", "--csv", "--page-size", page_size, *owner_flags, *type_flags, *flags)
         if result.returncode:
             safe_diagnostic(result)
             return None
@@ -116,22 +119,35 @@ def owned_inventory(owner, cli, *, explicit_owner=False, observed=None, counts=N
     return None
 
 
+def typed_owned_inventory(owner, cli):
+    """Require both supported Kaggle code-type inventories to be complete.
+
+    A profile list can include an entry without a kernel reference. Do not
+    discard it ourselves: ask Kaggle to filter to notebooks and scripts.
+    """
+    notebooks = owned_inventory(owner, cli, explicit_owner=True, kernel_type="notebook")
+    scripts = owned_inventory(owner, cli, explicit_owner=True, kernel_type="script")
+    if notebooks is None or scripts is None or notebooks.intersection(scripts):
+        return None
+    return notebooks | scripts
+
+
 def absent_from_inventory(ref, cli):
     """Require complete authenticated owned inventory; 403 is not absence.
 
-    Both queries use --mine. If the provider returns an ambiguous row for
-    the unfiltered profile, explicitly filter to the authenticated owner.
-    Never skip invalid rows or use a partial inventory; require a readable
-    notebook included in the resulting complete inventory.
+    Each query uses --mine. If the unfiltered profile is ambiguous, ask for
+    owner-filtered code, then independently list all notebook and script
+    types. Never skip invalid rows or use a partial inventory; require every
+    observed owned handle and a readable notebook in the complete inventory.
     """
     owner = ref.split("/", 1)[0]
     observed = set()
     seen = owned_inventory(owner, cli, observed=observed)
     if seen is None:
-        seen = owned_inventory(owner, cli, explicit_owner=True)
-        if seen is None or not observed.issubset(seen):
-            return False
-    if not seen or ref.lower() in seen:
+        seen = owned_inventory(owner, cli, explicit_owner=True, observed=observed)
+    if seen is None:
+        seen = typed_owned_inventory(owner, cli)
+    if not seen or not observed.issubset(seen) or ref.lower() in seen:
         return False
     for existing in sorted(seen)[:5]:
         check = cli("kernels", "status", existing)
