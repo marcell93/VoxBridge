@@ -160,3 +160,6 @@ after merge; PR runs are owner label-triggered only.
 References: [Colab runtime proxy](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime),
 [Colab synchronous execution](https://developers.google.com/colab/api/reference/mcp/tools_list/execute_code),
 [Drive API scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth).
+
+
+See [Federated training](FEDERATED_TRAINING.md) for the bounded two-worker FedAvg pilot.

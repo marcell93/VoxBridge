@@ -1,0 +1,84 @@
+name: Local model federated training (free research)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Explicit two-worker round (CPU only)
+        type: choice
+        options: [local, kaggle]
+        default: local
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m unittest discover -s tests -p 'test_federated.py' -v
+  round:
+    needs: tests
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
+       contains(fromJSON('["colab-federated-local","colab-federated-kaggle"]'), github.event.label.name) &&
+       github.event.sender.login == github.repository_owner &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'research/local-translation-models') ||
+      (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner)
+    concurrency:
+      group: voxbridge-colab-runtime
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      MODE: ${{ inputs.mode || (github.event.label.name == 'colab-federated-kaggle' && 'kaggle') || 'local' }}
+      CAMPAIGN: ${{ vars.COLAB_FEDERATED_CAMPAIGN || 'fedavg-v1' }}
+      SEQUENCE: ${{ vars.COLAB_FEDERATED_SEQUENCE || '1' }}
+      KAGGLE_OWNER: ${{ vars.KAGGLE_OWNER || 'marcellcalero' }}
+      KAGGLE_TRAINING_ENABLED: ${{ vars.KAGGLE_TRAINING_ENABLED }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU-only coordinator dependencies
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install official Kaggle CLI (only for Kaggle mode)
+        if: env.MODE == 'kaggle'
+        run: python -m pip install 'kaggle==2.2.6' 'six==1.17.0'
+      - name: Real bounded Colab + GitHub runner round
+        if: env.MODE == 'local'
+        env:
+          COLAB_EXEC_OAUTH_JSON: ${{ secrets.COLAB_EXEC_OAUTH_JSON }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+        run: |
+          python scripts/colab_federated_round.py --mode local --campaign "$CAMPAIGN" \
+            --sequence "$SEQUENCE" --commit "$(git rev-parse HEAD)"
+      - name: Real bounded Colab + Kaggle round
+        if: env.MODE == 'kaggle'
+        env:
+          COLAB_EXEC_OAUTH_JSON: ${{ secrets.COLAB_EXEC_OAUTH_JSON }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python scripts/colab_federated_round.py --mode kaggle --campaign "$CAMPAIGN" \
+            --sequence "$SEQUENCE" --owner "$KAGGLE_OWNER" --commit "$(git rev-parse HEAD)"
