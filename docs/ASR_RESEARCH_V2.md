@@ -41,7 +41,12 @@ initializations, batch 4, at most 180 epochs / five minutes each:
 Record train WER, CER, direct greedy CER without the silence tail,
 fraction of blank frames, coverage, compute p95 and optimization loss.
 Streaming inference uses the same framer as training. A synthetic
-optimizer/CTC control tests the basic learning mechanism. The
+optimizer positive control with exact frame labels tests the basic learning
+mechanism. A first synthetic warm-up/CTC check reduced loss but decoded the
+wrong tokens; see [failed initial gate](https://github.com/marcell93/VoxBridge/actions/runs/51951256557).
+The actual CTC hypotheses must still satisfy the separate real-audio
+memorization gate; synthetic loss or oracle-alignment accuracy alone is
+not evidence of speech recognition. The
 memorization gate is 100% nonempty, CER <=10%, WER <=30% on the
 16 training clips; **not** a generalization or release gate. If none
 passes, do not start a larger Scratch run. If one passes, select using

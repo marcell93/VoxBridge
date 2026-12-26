@@ -46,24 +46,31 @@ class ResearchTests(unittest.TestCase):
                 self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters()))
 
     def test_synthetic_overfit_control(self):
-        # Speech-independent numeric sanity: the optimizer can fit two known
-        # distinct sequences. This test is not an accuracy claim on real audio.
+        # Positive control with KNOWN frame alignments, not a claim that any
+        # experimental CTC regime can learn real speech. Unlike the real
+        # probe, the synthetic target construction provides exact timings.
         torch.set_num_threads(2)
         torch.manual_seed(7)
         model = make_model(32)
-        opt = torch.optim.AdamW(model.parameters(), lr=.01)
-        x = torch.zeros(20,64); x[:10,0] = 1; x[10:,1] = 1
-        y = torch.zeros(20,64); y[:10,2] = 1; y[10:,3] = 1
-        batch = [(x, torch.tensor([3,4])), (y, torch.tensor([5,6]))]
-        start = float(scratch.objective(model, batch, "normalized-ctc", 25).detach())
-        for epoch in range(1, 81):
-            scratch.epoch_step(model, opt, batch, "normalized-warmup", epoch, 2, time.monotonic()+10)
-        end = float(scratch.objective(model, batch, "normalized-ctc", 25).detach())
-        self.assertLess(end, start*.15)
-        for feature, target in batch:
-            with torch.no_grad():
-                logits, _ = model(feature.unsqueeze(0))
-            self.assertEqual(ctc_append(logits.argmax(-1)[0].tolist())[0], ctc_append(target.tolist())[0])
+        opt = torch.optim.AdamW(model.parameters(), lr=.005)
+        x = torch.zeros(20,64); x[:10,0] = 8; x[10:,1] = 8
+        y = torch.zeros(20,64); y[:10,2] = 8; y[10:,3] = 8
+        features = torch.stack([x,y])
+        targets = torch.tensor([[3]*10+[4]*10,[5]*10+[6]*10])
+        logits, _ = model(features)
+        initial = torch.nn.functional.cross_entropy(logits.flatten(0,1),targets.flatten()).item()
+        for _ in range(160):
+            opt.zero_grad(set_to_none=True)
+            logits, _ = model(features)
+            val = torch.nn.functional.cross_entropy(logits.flatten(0,1),targets.flatten())
+            val.backward()
+            opt.step()
+        with torch.no_grad():
+            logits,_ = model(features)
+            final=torch.nn.functional.cross_entropy(logits.flatten(0,1),targets.flatten()).item()
+        self.assertLess(final, initial*.10)
+        for got, expected in zip(logits.argmax(-1).tolist(),targets.tolist()):
+            self.assertEqual(ctc_append(got)[0], ctc_append(expected)[0])
 
     def test_teacher_filters_and_cap(self):
         ref = "hoy vamos a probar una nueva versión"

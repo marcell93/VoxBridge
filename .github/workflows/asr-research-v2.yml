@@ -152,11 +152,13 @@ jobs:
                   lines.push(`Train memorization only: ${fmt(r.scratch.probe_clips,0)} clips, ${fmt(r.scratch.probe_audio_seconds)} s. Dev not used in gate.`, '',
                     '| Variant | Epoch | Train WER % | Train CER % | Direct CER % | Blank frames % | Nonempty |',
                     '| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
+                  const gates=[];
                   for (const v of ['alignment-v3','normalized-ctc','normalized-warmup']) {
                     const a=r.scratch.variants?.[v]; if (!a || !Array.isArray(a.history)) continue;
                     for (const m of a.history.slice(0,7)) lines.push(`| ${v} | ${fmt(m.epoch,0)} | ${fmt(m.wer_pct)} | ${fmt(m.cer_pct)} | ${fmt(m.direct_cer_pct)} | ${fmt(m.blank_frame_pct)} | ${fmt(m.nonempty,0)}/${fmt(m.n,0)} |`);
-                    lines.push(`\n${v} memorization gate: ${a.sanity_pass === true ? 'pass' : 'fail'}.`);
+                    gates.push(`${v}: ${a.sanity_pass === true ? 'pass' : 'fail'}`);
                   }
+                  lines.push('', 'Memorization gates: '+gates.join('; '));
                   if (r.scratch.pilot && ['alignment-v3','normalized-ctc','normalized-warmup'].includes(r.scratch.pilot.variant)) {
                     lines.push(`\nFresh 1h pilot (${r.scratch.pilot.variant}):`, '', '| Epoch | Dev WER % | CER % | p95 compute ms | Nonempty |', '| ---: | ---: | ---: | ---: | ---: |');
                     for (const m of r.scratch.pilot.history.slice(0,4)) lines.push(`| ${fmt(m.epoch,0)} | ${fmt(m.wer_pct)} | ${fmt(m.cer_pct)} | ${fmt(m.p95_compute_ms)} | ${fmt(m.nonempty,0)}/${fmt(m.n,0)} |`);
