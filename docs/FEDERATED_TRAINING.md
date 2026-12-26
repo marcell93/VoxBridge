@@ -353,3 +353,42 @@ are published. No paid inference or GPU services are used. This is a
 controlled training-data/epoch experiment, not a distributed weight
 merge or an end-to-end conversational-latency test. Do not promote a
 model before independent held-out and device-level evaluation.
+
+### Completed 48-epoch comparison (2026-12-24)
+
+[Actions run 51575221179](https://github.com/marcell93/VoxBridge/actions/runs/51575221179)
+and [the complete PR #4 report](https://github.com/marcell93/VoxBridge/pull/4#issuecomment-8031861726)
+confirmed both arms reached epoch 48 with immutable private checkpoints
+and the same 266 development clips. The 1h arm used 651 clips (1.001 h)
+and continued from epoch 16; the 4h arm used 2,609 clips (4.001 h) and
+started at epoch zero. Effective training/session seconds: 337.86/421.04
+for the 1h continuation (118.28 additional effective seconds in its
+prior pilot), 1,035.32/1,136.35 for 4h.
+
+| Epoch | 1h WER % | 1h p95 compute ms | 4h WER % | 4h p95 compute ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 100.00 | 20.945 | 98.42 | 23.85 |
+| 8 | 99.92 | 20.920 | 99.66 | 24.09 |
+| 12 | 99.92 | 21.529 | 99.06 | 24.84 |
+| 16 | 99.74 | 21.241 | 100.64 | 23.91 |
+| 20 | 99.89 | 38.45 | 104.19 | 25.41 |
+| 24 | 99.74 | 38.53 | 106.00 | 24.99 |
+| 28 | 98.68 | 38.16 | 106.60 | 25.14 |
+| 32 | 100.11 | 39.01 | 104.26 | 24.65 |
+| 36 | 99.66 | 38.45 | 99.89 | 25.28 |
+| 40 | 98.49 | 38.22 | 99.85 | 25.34 |
+| 44 | 99.21 | 38.50 | 110.07 | 25.39 |
+| 48 | 98.91 | 38.29 | 99.70 | 25.26 |
+
+All measured blocks from epoch 20 onward in the 1h continuation and
+all 4h blocks produced 266/266 nonempty outputs, 21 critical lexical
+mismatches and 266/266 finals within 700 ms. The first 1h block at epoch
+4 had 0/266 nonempty outputs; epochs 8–16 had 266/266. The original linked
+reports preserve the complete per-block detail. WER may exceed 100%
+because of insertion errors. Best WER was 98.49% (1h, epoch 40) and
+98.42% (4h, epoch 4); neither passed the research gate. Timing comparisons
+across different hosted CPUs are not controlled, and compute time is not
+conversation latency. Keep these checkpoints research-only. There is no
+evidence that increasing epochs or data alone solves the failure.
+
+See [ASR_RESEARCH_V2.md](ASR_RESEARCH_V2.md) for the follow-up design.
