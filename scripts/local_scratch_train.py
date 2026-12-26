@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import sys
 import tempfile
 import time
 
@@ -25,6 +26,7 @@ from local_streaming_asr import replay, summarize, Update, TAIL_MS
 from rioplatense_scratch import (Framer, MELS, VOCAB, SEED, labels, ctc_append,
                                  batches, verified_rows, atomic_checkpoint)
 from scratch_learning_probe import select_subset, uniform_path, char_error
+from scratch_train_notify import notify_training_finished
 
 ARCH = "voxbridge-local-causal-conv-gru-v4"
 PHASES = (1, 4, 16)
@@ -263,6 +265,7 @@ def main():
     p.add_argument("--train-epochs", type=int, default=48)
     p.add_argument("--budget-minutes", type=int, default=180)
     p.add_argument("--train-after-probe", action="store_true")
+    p.add_argument("--no-notify", action="store_true", help="Skip Windows completion toast")
     args = p.parse_args()
     if min(args.threads, args.hidden, args.batch, args.probe_epochs, args.train_epochs, args.budget_minutes) < 1:
         p.error("All numeric settings must be positive")
@@ -273,6 +276,8 @@ def main():
     torch.set_num_threads(args.threads)
     torch.manual_seed(SEED)
     deadline = time.monotonic() + args.budget_minutes * 60
+    notify = not args.no_notify
+    exit_reason = None
     try:
         with tempfile.TemporaryDirectory(prefix="voxbridge-scratch-") as tmp:
             root = Path(tmp)
@@ -280,8 +285,13 @@ def main():
             identity = restore_input(root / "input", root / "data", args.stage)
             verified_rows(root / "data", args.stage)
             run(args, root / "data", identity, deadline)
+        exit_reason = "completed"
     except KeyboardInterrupt:
+        exit_reason = "interrupted"
         print("Stopped. Last completed epoch remains in training.pt; resume the same command.")
+    finally:
+        if notify and exit_reason and sys.platform == "win32":
+            notify_training_finished(args.output, reason=exit_reason)
 
 
 if __name__ == "__main__":

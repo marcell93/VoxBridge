@@ -77,7 +77,9 @@ same output directory.
 - Saves `training.pt` (model, optimizer, recipe/data identity,
   completed phase/epoch, history) atomically every completed epoch;
   `metrics.json` contains aggregate diagnostics. `best-dev.pt` retains
-  the best observed pilot dev WER. Restart the same command to resume.
+  the best observed pilot dev WER. On **Windows**, a completion toast
+  and `training-finished.txt` are written when the run exits normally
+  or after Ctrl+C; pass `--no-notify` to disable. Restart the same command to resume.
   Ctrl+C or time expiry during an epoch retains the last completed
   epoch; an interrupted epoch is repeated. Budget is checked at
   batch boundaries, so data preparation/evaluation can finish past

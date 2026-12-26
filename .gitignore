@@ -5,6 +5,7 @@
 # Local Python services
 __pycache__/
 .venv/
+.venv-*/
 
 # IDE / editor
 .idea/

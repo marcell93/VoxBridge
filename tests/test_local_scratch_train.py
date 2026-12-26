@@ -8,6 +8,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from local_scratch_train import AcousticModel, objective, passed, features
+from scratch_train_notify import summary_from_metrics
 from rioplatense_scratch import MELS, atomic_checkpoint, labels, ctc_append
 from scratch_learning_probe import uniform_path
 
@@ -54,6 +55,15 @@ class LocalScratchTests(unittest.TestCase):
         self.assertTrue(passed({"n":4,"nonempty":4,"errors":0,"wer_pct":10,"cer_pct":5}))
         self.assertFalse(passed({"n":4,"nonempty":3,"errors":0,"wer_pct":10,"cer_pct":5}))
         self.assertFalse(passed({"n":4,"nonempty":4,"errors":0,"wer_pct":99,"cer_pct":90}))
+
+    def test_metrics_notification_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.json"
+            path.write_text('{"phase_index":1,"epoch":3,"history":[{"phase":"4","epoch":3,"wer_pct":25,"cer_pct":8}]}',
+                            encoding="utf-8")
+            text = summary_from_metrics(path)
+            self.assertIn("phase=4", text)
+            self.assertIn("WER=25%", text)
 
 
 if __name__ == "__main__":
