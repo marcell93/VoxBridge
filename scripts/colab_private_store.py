@@ -73,7 +73,7 @@ class PrivateStore:
                                         chunksize=8*1024*1024)
                 done = False
                 while not done:
-                    _, done = d.next_chunk(num_retries=0)
+                    _, done = d.next_chunk(num_retries=3)
                     if f.tell() > size:
                         raise ValueError("Stored bundle exceeded length")
             if partial.stat().st_size != size or digest(partial) != sha:
@@ -94,8 +94,15 @@ class PrivateStore:
         media = MediaFileUpload(str(source), mimetype="application/zip", chunksize=8*1024*1024, resumable=True)
         request = self.service.files().create(body=body, media_body=media, fields=FILE_FIELDS)
         result = None
-        while result is None:
-            _, result = request.next_chunk(num_retries=0)
+        try:
+            while result is None:
+                _, result = request.next_chunk(num_retries=3)
+        except Exception:
+            # A disconnected final response can hide a successful upload.
+            # Never issue a second create or overwrite an ambiguous name.
+            result = self.find(name)
+            if result is None:
+                raise
         self.require_private(result)
         if (result.get("name") != name or result.get("parents") != [self.folder]
                 or int(result["size"]) != source.stat().st_size
@@ -103,7 +110,8 @@ class PrivateStore:
             raise ValueError("Upload identity not confirmed")
         # Verify durable byte-identical readback, not just server metadata.
         with tempfile.TemporaryDirectory() as tmp:
-            self.get(name, Path(tmp)/"verify.zip")
+            if self.get(name, Path(tmp)/"verify.zip") != sha:
+                raise ValueError("Upload readback identity changed")
         return sha
 
 
