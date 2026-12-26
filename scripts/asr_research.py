@@ -204,8 +204,14 @@ def moonshine_run(store, root, args, identity, input_hash, public, progress):
                           "best_dev_loss": float(summary["best_dev_loss"]),
                           "steps_per_epoch": int(rec["settings"]["steps_per_epoch"])}
     progress("checkpoint")
-    public["private_readback"] = persist_arm(store, root, args.run_key, args.arm, size, identity, input_hash,
-                                            output, rec, args.commit)
+    try:
+        public["private_readback"] = persist_arm(store, root, args.run_key, args.arm, size, identity, input_hash,
+                                                output, rec, args.commit)
+    except Exception as exc:
+        # Preserve native evaluation results even when the private transfer
+        # fails; no candidate is eligible without verified readback.
+        public["private_readback"] = False
+        public["checkpoint_error_type"] = type(exc).__name__
     progress("paired-evaluation")
     candidate = export_runtime(output / STAGE / "adapted", tokenizer, root / "candidate-export",
                                args.upstream, root / "export-work")
@@ -214,8 +220,8 @@ def moonshine_run(store, root, args, identity, input_hash, public, progress):
     pair = comparison(a, b)
     public["paired"] = {"baseline": aggregate(pair["baseline"]), "candidate": aggregate(pair["candidate"]),
                         "wer_gain_pp": pair["wer_gain_pp"],
-                        "eligible_for_further_testing": pair["eligible_for_further_testing"],
-                        "reasons": pair["reasons"]}
+                        "eligible_for_further_testing": pair["eligible_for_further_testing"] and public["private_readback"],
+                        "reasons": pair["reasons"] + ([] if public["private_readback"] else ["checkpoint-not-verified"])}
     public["status"] = "complete"
 
 
@@ -285,7 +291,7 @@ def main():
         public["error_type"] = type(exc).__name__
     public["wall_seconds"] = round(time.monotonic() - started, 3)
     progress(public["phase"])
-    return int(public["status"] == "error")
+    return int(public["status"] == "error" or public.get("private_readback") is False)
 
 
 if __name__ == "__main__":

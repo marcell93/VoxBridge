@@ -1,0 +1,220 @@
+name: Small corpus scaling (private, free CPU)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/small_scale_research.py'
+      - 'scripts/local_scratch_train.py'
+      - 'scripts/kaggle_rioplatense_data.py'
+      - 'scripts/colab_private_store.py'
+      - 'tests/test_small_scale_research.py'
+      - 'tests/test_local_scratch_train.py'
+      - '.github/workflows/small-scale-research.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client
+      - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: |
+          python -m unittest discover -s tests -p 'test_asr_research.py' -v
+          python -m unittest discover -s tests -p 'test_small_scale_research.py' -v
+          python -m unittest discover -s tests -p 'test_local_scratch_train.py' -v
+          python -m unittest discover -s tests -p 'test_colab*.py' -v
+  small:
+    needs: tests
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-scale-run-v1' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/asr-learnability-v2'
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - stage: 4h
+            timeout: 225
+          - stage: 8h
+            timeout: 350
+    concurrency:
+      group: voxbridge-small-scale-${{ matrix.stage }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    env:
+      STAGE: ${{ matrix.stage }}
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+      COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Confirm free research and install controller
+        run: |
+          test "$COLAB_FREE_CONFIRMED" = true
+          test "$COLAB_REAL_TRAINING_CONFIRMED" = true
+          python -m pip install numpy httpx google-api-python-client google-auth
+      - name: Check existing private bundle
+        id: input
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          PYTHONPATH=scripts python - <<'PYCODE'
+          import os
+          from pathlib import Path
+          from colab_remote_training import storage
+          stage=os.environ["STAGE"]
+          if stage not in ("4h","8h"):
+              raise ValueError("Invalid stage")
+          existing=bool(storage().find(f"input-{stage}.zip"))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+              out.write(f"missing={str(not existing).lower()}\n")
+          if not existing and stage != "8h":
+              raise ValueError("Expected verified 4h input")
+          print("Private stage already present." if existing else "Preparing missing 8h private stage.")
+          PYCODE
+      - name: Prepare missing 8h train/dev-only bundle
+        if: matrix.stage == '8h' && steps.input.outputs.missing == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MDC_API_KEY: ${{ secrets.MDC_API_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$MDC_API_KEY"
+          sudo apt-get update -qq && sudo apt-get install -y -qq libsndfile1 ffmpeg
+          python -m pip install scipy soundfile datacollective
+          mkdir -p "$RUNNER_TEMP/voxbridge-original"
+          curl --fail --silent --show-error --location --max-time 300 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/17492364385/zip" \
+            -o "$RUNNER_TEMP/voxbridge-original/streaming-1000-corpus.zip"
+          PYTHONPATH=scripts python - >"$RUNNER_TEMP/private-source.log" 2>&1 <<'PYCODE'
+          from pathlib import Path
+          import os
+          from datacollective import download_dataset
+          from rioplatense_drive import verified_copy,CV_SHA256
+          root=Path(os.environ["RUNNER_TEMP"])/"voxbridge-original"
+          downloaded=Path(download_dataset("cmr468dhn00lvmm07a22jwgh5",download_directory=str(root)))
+          verified_copy(downloaded,root/"rioplatense.tar.gz",CV_SHA256)
+          PYCODE
+          python scripts/kaggle_rioplatense_data.py --owner "${GITHUB_REPOSITORY_OWNER,,}" --stage "$STAGE" \
+            --cv "$RUNNER_TEMP/voxbridge-original/rioplatense.tar.gz" \
+            --benchmark "$RUNNER_TEMP/voxbridge-original/streaming-1000-corpus.zip" \
+            --output "$RUNNER_TEMP/voxbridge-portable" >"$RUNNER_TEMP/private-prepare.log" 2>&1
+          echo 'Verified train/dev-only input prepared.'
+      - name: Persist verified 8h input (private readback)
+        if: matrix.stage == '8h' && steps.input.outputs.missing == 'true'
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          python scripts/colab_remote_training.py --mode publish-input --stage "$STAGE" \
+            --input-dir "$RUNNER_TEMP/voxbridge-portable" >"$RUNNER_TEMP/private-publish.log" 2>&1
+          echo 'Private input verified.'
+      - name: Install pinned native CPU stack
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Train and repeat matched native CPU replay
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_scale_research.py --stage "$STAGE" --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --commit "$(git rev-parse HEAD)" --upstream "$RUNNER_TEMP/moonshine" \
+            --metrics-output "$RUNNER_TEMP/small-$STAGE.json" >"$RUNNER_TEMP/private-training.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/small-$STAGE.json" ]]; then
+            cat "$RUNNER_TEMP/small-$STAGE.json"
+          else
+            echo 'No verified aggregate report.'
+          fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-scale-public-${{ matrix.stage }}
+          path: ${{ runner.temp }}/small-${{ matrix.stage }}.json
+          if-no-files-found: ignore
+          retention-days: 14
+  report:
+    needs: small
+    if: >-
+      always() && needs.small.result != 'skipped' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-scale-run-v1' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/asr-learnability-v2'
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: small-scale-public-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/reports
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs'), path = require('path');
+            const fmt = (x, n=2) => Number.isFinite(x) ? x.toFixed(n) : 'n/a';
+            const lines = ['## Small scale-up: 4h / 8h matched dev results',
+              `[Workflow run](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              'Free CPU, no Scratch training, no paid API, no test set or deployment approval.'];
+            for (const stage of ['4h','8h']) {
+              lines.push('', `### ${stage}`);
+              try {
+                const r = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP,'reports',`small-${stage}.json`)));
+                if (r.schema !== 1 || r.stage !== stage || r.not_a_deployment_approval !== true || !['complete','error','in-progress'].includes(r.status)) throw Error();
+                lines.push(`Status: **${r.status}**; wall ${fmt(r.wall_seconds/60)} min; private checkpoint readback: ${r.private_readback === true}.`);
+                if (r.training) lines.push(`Train ${fmt(r.training.seconds/60)} min; clips ${fmt(r.train_clips,0)}; steps ${fmt(r.training.steps,0)}/${fmt(r.training.steps_per_epoch,0)}; best step ${fmt(r.training.best_step,0)}; dev loss ${fmt(r.training.baseline_dev_loss,4)} → ${fmt(r.training.best_dev_loss,4)}.`);
+                for (const [i,rep] of (r.repeats || []).slice(0,2).entries()) {
+                  lines.push('', `Repeat ${i+1}`, '| Model | WER % | Nonempty | p95 compute ms | p95 first-final ms | Critical | Finals ≤700ms | RTF p95 |',
+                  '|---|---:|---:|---:|---:|---:|---:|---:|');
+                  for (const k of ['base','incumbent','candidate']) {
+                    const m=rep.metrics[k];
+                    lines.push(`| ${k} | ${fmt(m.wer_pct)} | ${fmt(m.nonempty,0)}/${fmt(m.n,0)} | ${fmt(m.p95_compute_ms)} | ${fmt(m.p95_first_final_ms)} | ${fmt(m.critical_lexical_mismatches,0)} | ${fmt(m.final_within_700ms,0)} | ${fmt(m.rtf_p95,3)} |`);
+                  }
+                  for (const k of ['against_base','against_incumbent']) {
+                    const g=rep[k];
+                    lines.push(`- ${k}: gain ${fmt(g.wer_gain_pp)} pp; paired clip bootstrap 95% interval [${fmt(g.bootstrap.low_pp)}, ${fmt(g.bootstrap.high_pp)}] pp; research gate ${g.research_pass===true?'pass':'fail'}; strict gate ${g.strict_pass===true?'pass':'fail'}.`);
+                  }
+                }
+                lines.push(`Overall strict gate: **${r.strict_pass===true?'pass':'not passed'}**.`);
+              } catch { lines.push('No complete verified aggregate report; see job conclusion.'); }
+            }
+            lines.push('', 'Compare timing only within each matched CPU replay. Bootstrap is clip-level, not speaker-level; first-final is not translation or call latency.');
+            const body=lines.join('\n');
+            await core.summary.addRaw(body).write();
+            await github.rest.issues.createComment({...context.repo,issue_number:context.issue.number,body});

@@ -132,7 +132,7 @@ def restore_input(root, dest, stage):
             p = dest / key
             p.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(existing[0], p)
-    if {str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file()} != set(files):
+    if {p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()} != set(files):
         raise ValueError("Unexpected input member(s)")
     for key, digest in files.items():
         if sha(dest / key) != digest:
@@ -149,7 +149,7 @@ def restore_input(root, dest, stage):
                 raise ValueError("Invalid or overlapping input audio")
             seen.add(key)
             row["audio"] = str(dest / key)
-        path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+        path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     if seen != {key for key in files if key.startswith("wav/")}:
         raise ValueError("Unused/unverified audio files")
     return rec

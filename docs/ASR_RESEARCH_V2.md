@@ -99,3 +99,99 @@ paced Spanish/English streaming, no lost utterances or critical errors,
 and measured speaker-to-speaker time to first synthesized audio on the
 target Windows hardware. Do not promote or change runtime defaults
 until a candidate passes the complete release protocol.
+
+## Completed 1h results (2026-12-26)
+
+[Run 51951489526](https://github.com/marcell93/VoxBridge/actions/runs/51951489526)
+and [aggregate PR report](https://github.com/marcell93/VoxBridge/pull/5#issuecomment-8094798484).
+All timings below are within matched 2-thread CPU runs. Seven unit tests
+passed. Scratch real-audio memorization used 16 clips (90.98 s); all
+three recipes failed at epoch 180:
+
+| Probe | Train WER | Train CER |
+|---|---:|---:|
+| Alignment-v3 | 98.22% | 88.82% |
+| Normalized CTC | 99.41% | 94.71% |
+| Normalized warm-up | 99.41% | 94.71% |
+
+Scratch probe elapsed 355.61 seconds; no larger pilot unlocked. More
+epochs alone are not justified. Tiny and Small each completed 82/82
+optimizer steps, representing one nominal epoch.
+
+| Model | Matched WER base → candidate | First-final p95 ms | Final ≤700 ms | Critical mismatches | RTF p95 | Training seconds |
+|---|---:|---:|---:|---:|---:|---:|
+| Tiny 1h | 8.07 → 8.30% | 253.98 → 262.64 | 266 → 266 | 1 → 1 | .099 → .101 | 190.04 |
+| Small 1h | 7.16 → 6.83% | 532.544 → 620.50 | 260 → 257 | 1 → 0 | .496 → .511 | 1299.791 |
+
+Both reported 266/266 nonempty. Small compute p95 was 3623.90 →
+3594.33 ms (total per clip, not first-final latency). Total Small wall
+time was 3373.754 s including input, training, export and evaluation.
+Small passed the previous research gate, Tiny did not. Small's initial
+unmatched baseline WER was 7.35%, versus 7.16% in the matched replay,
+so repeated same-run comparisons are necessary. No model is promoted.
+Small 1h is the private research incumbent, not the default release.
+
+Reference-filtered distillation changed 130/651 train targets (teacher
+train WER 5.85%); Tiny-distill completed 82/82 steps in 250.08 s,
+but best step was zero and reported dev loss remained 0.2546.
+A BrokenPipeError occurred during private checkpoint persistence; no
+verified readback or candidate WER was obtained. Do not claim a
+distillation gain. Storage now retries bounded resumable chunks and
+checks for an exact private bundle after an ambiguous final response,
+never creating a duplicate. A failed checkpoint transfer no longer
+prevents local native replay; it blocks eligibility and fails the job.
+
+## Small scale-up, 4h and 8h
+
+The owner-only `small-scale-run-v1` label on this same PR launches two
+independent standard GitHub Actions CPU jobs in parallel after unit
+tests. No Colab/Kaggle runtime or paid inference call is initiated.
+The existing 4h input is reused. If absent, 8h input is prepared from
+the original checksum-verified Common Voice source and reserved
+benchmark archive while that artifact remains available; only
+train/dev is persisted in owner-private Drive. No held-out benchmark
+or test audio participates in tuning. A bootstrap failure is explicit,
+not silently replaced by a different dataset.
+
+Both arms start from exactly the original public Small ES revision
+`8cb0974f29ca24d6b645518c430efc8c57cd0073`, encoder-only LoRA rank
+4, batch 8, two CPU threads, one full epoch, evaluations every 100
+steps (changed from 25 for the larger arms). Independent starts isolate
+the effect of the training-data budget more cleanly than chaining
+adapters; the cadence change is a potential confound. Do not compare
+wall-clock time as if it were solely training time. The previous
+1h checkpoint is verified against the same development identity and
+used as a second comparator. Each job exports base, 1h incumbent and
+new candidate to native INT8; repeats the same dev replay in forward
+and reverse model order; and reports the original research gate and
+a stricter exploratory gate against **both** comparators, both repeats:
+
+- WER gain >= 0.2 percentage points; no loss of nonempty outputs or
+  regression in critical number/negation mismatches.
+- No regression in number of finals within 700 ms; p95 first-final
+  <= 700 ms and within the existing relative research bound.
+- Compute p95 within 110% of comparator, RTF p95 <= 1 and <= 110%
+  of comparator.
+- Paired clip bootstrap (2,000 draws, fixed seed) 95% lower gain bound
+  greater than zero. This is not speaker-cluster uncertainty and the
+  dev set is used for checkpoint selection, so it is not a test-set CI.
+- Verified private checkpoint readback; no candidate promotion otherwise.
+
+Record audio budget, train clips, optimizer steps, best step, training
+seconds, elapsed wall time, all aggregate metrics, and reasons in
+numeric JSON and the automatic PR report. Caps: 225 minutes (4h),
+350 minutes (8h). Rough extrapolation from the preceding 1h run is
+~87 and ~173 minutes of optimizer training respectively, **not a
+guarantee**; exports, downloads, repeated replay, machine contention
+and the larger evaluation cadence add time. Checkpoints from
+interrupted Moonshine arms cannot be resumed mid-optimizer. A lower
+development WER is not evidence of end-to-end conversational speed
+or a guarantee of reaching 5%.
+
+## Scratch: owner-operated Windows CPU experiment
+
+See [LOCAL_SCRATCH_TRAINING.md](LOCAL_SCRATCH_TRAINING.md). The
+new causal conv/GRU recipe is intentionally separate from prior
+failed models. Scratch's real-audio training is local only in this
+round; its unit checks run in CI. The probe is a necessary
+learnability check, not a release claim.
