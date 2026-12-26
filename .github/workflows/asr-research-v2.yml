@@ -1,0 +1,173 @@
+name: ASR learnability and matched adaptation (private, free CPU)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/asr_research.py'
+      - 'scripts/scratch_learning_probe.py'
+      - 'tests/test_asr_research.py'
+      - '.github/workflows/asr-research-v2.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx
+      - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m unittest discover -s tests -p 'test_asr_research.py' -v
+  experiment:
+    needs: tests
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'asr-research-v2-run' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/asr-learnability-v2'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        arm: [scratch, tiny, small, tiny-distill]
+    concurrency:
+      group: voxbridge-asr-r2-${{ matrix.arm }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client google-auth
+      - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Install native CPU training/export stack
+        if: matrix.arm != 'scratch'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Verified private data training and evaluation (aggregate logs only)
+        env:
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+        run: |
+          set +e
+          python scripts/asr_research.py --arm "$ARM" --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --commit "$(git rev-parse HEAD)" --upstream "$RUNNER_TEMP/moonshine" \
+            --metrics-output "$RUNNER_TEMP/asr-$ARM.json" >"$RUNNER_TEMP/asr-private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/asr-$ARM.json" ]]; then
+            echo 'VOXBRIDGE_ASR_RESEARCH (aggregate only):'
+            cat "$RUNNER_TEMP/asr-$ARM.json"
+          else
+            echo 'No verified aggregate report available (failed before metrics initialization).'
+          fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: asr-r2-public-${{ matrix.arm }}
+          path: ${{ runner.temp }}/asr-${{ matrix.arm }}.json
+          if-no-files-found: ignore
+          retention-days: 14
+  report:
+    needs: experiment
+    if: >-
+      always() && needs.experiment.result != 'skipped' &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'asr-research-v2-run' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/asr-learnability-v2'
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: asr-r2-public-*
+          path: ${{ runner.temp }}/reports
+          merge-multiple: true
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs'), path = require('path');
+            const arms = ['scratch', 'tiny', 'small', 'tiny-distill'];
+            const fmt = (x, digits=2) => Number.isFinite(x) ? x.toFixed(digits) : 'n/a';
+            const status = new Set(['complete','error','no-eligible-teacher-targets','in-progress']);
+            const lines = [
+              '## ASR learnability and matched CPU adaptation results',
+              `[Workflow run](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              'Only aggregate train/dev metrics; no held-out test, weights or deployment approval.',
+              ''
+            ];
+            for (const arm of arms) {
+              lines.push(`### ${arm}`);
+              try {
+                const r = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'reports', `asr-${arm}.json`),'utf8'));
+                if (r.schema !== 1 || r.arm !== arm || r.not_a_deployment_approval !== true || !status.has(r.status)) throw Error();
+                lines.push(`Status: **${r.status}**; wall ${fmt(r.wall_seconds)} s.`);
+                if (r.status === 'error' || r.status === 'in-progress') {
+                  const phases = ['preflight','private-input','teacher','baseline','train','checkpoint','paired-evaluation','scratch'];
+                  if (phases.includes(r.phase)) lines.push(`Last phase: ${r.phase}.`);
+                }
+                if (r.training) lines.push(`Optimizer steps: ${fmt(r.training.steps,0)} / ${fmt(r.training.steps_per_epoch,0)}; best step ${fmt(r.training.best_step,0)}; train ${fmt(r.training.seconds)} s; dev loss ${fmt(r.training.baseline_dev_loss,4)} → ${fmt(r.training.best_dev_loss,4)}; private readback: ${r.private_readback === true}.`);
+                if (r.distillation) lines.push(`Teacher targets used: ${fmt(r.distillation.teacher_targets_used,0)}; original human targets retained: ${fmt(r.distillation.human_targets_retained,0)}; teacher train WER: ${fmt(r.teacher_train?.wer_pct)}%.`);
+                if (r.paired) {
+                  lines.push('', '| Model | Dev WER % | Nonempty | p95 compute ms | p95 first-final ms | Critical | Final ≤700ms | RTF p95 |',
+                  '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+                  for (const kind of ['baseline','candidate']) {
+                    const m = r.paired[kind];
+                    lines.push(`| ${kind} | ${fmt(m.wer_pct)} | ${fmt(m.nonempty,0)}/${fmt(m.n,0)} | ${fmt(m.p95_compute_ms)} | ${fmt(m.p95_first_final_ms)} | ${fmt(m.critical_lexical_mismatches,0)} | ${fmt(m.final_within_700ms,0)} | ${fmt(m.rtf_p95,3)} |`);
+                  }
+                  lines.push(`Research gate: **${r.paired.eligible_for_further_testing === true ? 'pass' : 'fail'}**; WER gain ${fmt(r.paired.wer_gain_pp)} pp. No deployment approval.`);
+                  const reasons = ['errors-or-completeness','insufficient-wer-gain','critical-words-regression','missing-final-timing','first-final-p95-regression','rtf-p95-regression'];
+                  if (Array.isArray(r.paired.reasons)) lines.push('Gate reasons: '+r.paired.reasons.filter(x => reasons.includes(x)).join(', '));
+                }
+                if (r.scratch) {
+                  lines.push(`Train memorization only: ${fmt(r.scratch.probe_clips,0)} clips, ${fmt(r.scratch.probe_audio_seconds)} s. Dev not used in gate.`, '',
+                    '| Variant | Epoch | Train WER % | Train CER % | Direct CER % | Blank frames % | Nonempty |',
+                    '| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
+                  for (const v of ['alignment-v3','normalized-ctc','normalized-warmup']) {
+                    const a=r.scratch.variants?.[v]; if (!a || !Array.isArray(a.history)) continue;
+                    for (const m of a.history.slice(0,7)) lines.push(`| ${v} | ${fmt(m.epoch,0)} | ${fmt(m.wer_pct)} | ${fmt(m.cer_pct)} | ${fmt(m.direct_cer_pct)} | ${fmt(m.blank_frame_pct)} | ${fmt(m.nonempty,0)}/${fmt(m.n,0)} |`);
+                    lines.push(`\n${v} memorization gate: ${a.sanity_pass === true ? 'pass' : 'fail'}.`);
+                  }
+                  if (r.scratch.pilot && ['alignment-v3','normalized-ctc','normalized-warmup'].includes(r.scratch.pilot.variant)) {
+                    lines.push(`\nFresh 1h pilot (${r.scratch.pilot.variant}):`, '', '| Epoch | Dev WER % | CER % | p95 compute ms | Nonempty |', '| ---: | ---: | ---: | ---: | ---: |');
+                    for (const m of r.scratch.pilot.history.slice(0,4)) lines.push(`| ${fmt(m.epoch,0)} | ${fmt(m.wer_pct)} | ${fmt(m.cer_pct)} | ${fmt(m.p95_compute_ms)} | ${fmt(m.nonempty,0)}/${fmt(m.n,0)} |`);
+                  } else lines.push('No fresh 1h scratch pilot unlocked.');
+                }
+              } catch {
+                lines.push('No complete verified aggregate report. Inspect workflow job conclusion.');
+              }
+              lines.push('');
+            }
+            lines.push('Compare timing only within paired runs on the same CPU. Train-set memorization is not generalization. No speaker-to-speaker conversational latency claim.');
+            const body=lines.join('\n');
+            await core.summary.addRaw(body).write();
+            await github.rest.issues.createComment({...context.repo,issue_number:context.issue.number,body});
