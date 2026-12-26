@@ -10,8 +10,8 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
-import tempfile
 import time
 
 import numpy as np
@@ -31,6 +31,82 @@ from scratch_train_notify import notify_training_finished
 ARCH = "voxbridge-local-causal-conv-gru-v4"
 PHASES = (1, 4, 16)
 TAIL = bytes(TAIL_MS * 32)
+CACHE_IDENTITY = "data-identity.json"
+STABLE_CONFIG_KEYS = ("architecture", "stage", "stage_sha256", "dev_sha256",
+                      "hidden", "batch", "seed", "vocab")
+
+
+def archive_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def load_verified_data(args) -> tuple[Path, dict]:
+    """Reuse extracted train/dev tree beside --output to avoid re-unzipping each resume."""
+    cache_root = (args.data_cache or args.output / "verified-data").resolve()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    data_dir = cache_root / "data"
+    identity_path = cache_root / CACHE_IDENTITY
+    digest = archive_sha256(args.input)
+    if identity_path.is_file() and (data_dir / f"manifests/train-{args.stage}.jsonl").is_file():
+        stored = json.loads(identity_path.read_text(encoding="utf-8"))
+        if (stored.get("stage") == args.stage
+                and stored.get("input_archive_sha256") == digest):
+            verified_rows(data_dir, args.stage)
+            print(f"Using cached verified data at {cache_root}", flush=True)
+            return data_dir, {"stage_sha256": stored["stage_sha256"], "dev_sha256": stored["dev_sha256"]}
+    bundle = cache_root / "input-bundle"
+    if bundle.exists():
+        shutil.rmtree(bundle)
+    if data_dir.exists():
+        shutil.rmtree(data_dir)
+    safe_extract(args.input, bundle)
+    identity = restore_input(bundle, data_dir, args.stage)
+    verified_rows(data_dir, args.stage)
+    identity_path.write_text(json.dumps({
+        "stage": args.stage,
+        "input_archive_sha256": digest,
+        "stage_sha256": identity["stage_sha256"],
+        "dev_sha256": identity["dev_sha256"],
+    }, sort_keys=True), encoding="utf-8")
+    print(f"Prepared verified data cache at {cache_root}", flush=True)
+    return data_dir, identity
+
+
+def feature_cache_path(output: Path, key: str, stage_sha: str) -> Path:
+    return output / f"features-{key}-{stage_sha[:16]}.pt"
+
+
+def cached_features(output: Path, key: str, stage_sha: str, clips) -> list:
+    path = feature_cache_path(output, key, stage_sha)
+    if path.is_file():
+        blob = torch.load(path, map_location="cpu", weights_only=True)
+        if blob.get("key") == key and blob.get("stage_sha256") == stage_sha:
+            return blob["examples"]
+    examples = features(clips)
+    atomic_checkpoint(path, {"key": key, "stage_sha256": stage_sha, "examples": examples})
+    return examples
+
+
+def should_evaluate(epoch: int, limit: int, interval: int) -> bool:
+    return epoch == 1 or epoch % interval == 0 or epoch == limit
+
+
+def should_checkpoint(epoch: int, limit: int, interval: int, *, evaluated: bool, advanced: bool) -> bool:
+    if evaluated or advanced:
+        return True
+    return interval <= 1 or epoch % interval == 0 or epoch == limit
+
+
+def merge_checkpoint_config(saved: dict, current: dict) -> None:
+    if saved == current:
+        return
+    stable_saved = {k: saved[k] for k in STABLE_CONFIG_KEYS}
+    stable_current = {k: current[k] for k in STABLE_CONFIG_KEYS}
+    if stable_saved != stable_current:
+        raise ValueError("Checkpoint recipe/data changed; choose a new output directory")
+    if saved.get("implementation_sha256") != current["implementation_sha256"]:
+        print("Trainer code changed; resuming weights with the current implementation.", flush=True)
 
 
 class AcousticModel(nn.Module):
@@ -173,8 +249,8 @@ def run(args, data, identity, deadline):
     phase, epoch, history, train_seconds = 0, 0, [], 0.
     if path.is_file():
         state = torch.load(path, map_location="cpu", weights_only=True)
-        if state["config"] != config:
-            raise ValueError("Checkpoint recipe/data changed; choose a new output directory")
+        merge_checkpoint_config(state["config"], config)
+        config = state["config"] = {**state["config"], "implementation_sha256": config["implementation_sha256"]}
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         phase, epoch, history, train_seconds = (state[k] for k in ("phase", "epoch", "history", "train_seconds"))
@@ -201,7 +277,8 @@ def run(args, data, identity, deadline):
             print(f"Probe {PHASES[phase]} stalled. Increase --probe-epochs to resume; do not scale blindly.", flush=True)
             return
         subset = probe[:PHASES[phase]] if is_probe else train
-        examples = features(subset)
+        feat_key = str(PHASES[phase]) if is_probe else "pilot"
+        examples = cached_features(args.output, feat_key, identity["stage_sha256"], subset)
         if is_probe and len(examples) != len(subset):
             raise ValueError("Probe has infeasible examples")
         eval_clips = subset if is_probe else list(cv_clips(data / "manifests/dev.jsonl"))
@@ -226,7 +303,8 @@ def run(args, data, identity, deadline):
                 total += float(loss.detach()) * len(batch)
             train_seconds += time.monotonic() - started
             epoch += 1
-            evaluate = (epoch == 1 or epoch % (5 if is_probe else 4) == 0 or epoch == limit)
+            eval_every = args.probe_eval_every if is_probe else args.pilot_eval_every
+            evaluate = should_evaluate(epoch, limit, eval_every)
             if evaluate:
                 m = measure(model, eval_clips)
                 record = {"phase": str(PHASES[phase]) if is_probe else "pilot", "epoch": epoch,
@@ -236,16 +314,21 @@ def run(args, data, identity, deadline):
                 if not is_probe and m["wer_pct"] < best:
                     best = m["wer_pct"]
                     atomic_checkpoint(args.output / "best-dev.pt", {"config": config, "model": model.state_dict(), "metrics": record})
+                advanced = False
                 if is_probe and passed(m):
                     # Advance only after measuring greedy streaming with its real tail.
                     phase += 1
                     epoch = 0
                     opt = torch.optim.AdamW(model.parameters(), lr=.001)
+                    advanced = True
                     save()
                     break
-            # Persist optimizer after every complete epoch. Interrupted epochs
-            # leave the previous atomic checkpoint intact.
-            save()
+            else:
+                advanced = False
+            # Persist optimizer after complete epochs; less often when --checkpoint-every > 1.
+            if should_checkpoint(epoch, limit, args.checkpoint_every,
+                                 evaluated=evaluate, advanced=advanced):
+                save()
             if time.monotonic() >= deadline:
                 print("Time budget reached; resume the same command.", flush=True)
                 return
@@ -266,8 +349,17 @@ def main():
     p.add_argument("--budget-minutes", type=int, default=180)
     p.add_argument("--train-after-probe", action="store_true")
     p.add_argument("--no-notify", action="store_true", help="Skip Windows completion toast")
+    p.add_argument("--data-cache", type=Path,
+                   help="Persistent verified train/dev tree (default: <output>/verified-data)")
+    p.add_argument("--probe-eval-every", type=int, default=5,
+                   help="Streaming probe metrics every N epochs (default: 5)")
+    p.add_argument("--pilot-eval-every", type=int, default=4,
+                   help="Dev metrics every N pilot epochs (default: 4)")
+    p.add_argument("--checkpoint-every", type=int, default=1,
+                   help="Save training.pt every N epochs (always on eval/pass); default 1")
     args = p.parse_args()
-    if min(args.threads, args.hidden, args.batch, args.probe_epochs, args.train_epochs, args.budget_minutes) < 1:
+    if min(args.threads, args.hidden, args.batch, args.probe_epochs, args.train_epochs,
+           args.budget_minutes, args.probe_eval_every, args.pilot_eval_every, args.checkpoint_every) < 1:
         p.error("All numeric settings must be positive")
     args.output = args.output.resolve()
     if args.output.is_relative_to(Path(__file__).resolve().parents[1]):
@@ -279,12 +371,8 @@ def main():
     notify = not args.no_notify
     exit_reason = None
     try:
-        with tempfile.TemporaryDirectory(prefix="voxbridge-scratch-") as tmp:
-            root = Path(tmp)
-            safe_extract(args.input, root / "input")
-            identity = restore_input(root / "input", root / "data", args.stage)
-            verified_rows(root / "data", args.stage)
-            run(args, root / "data", identity, deadline)
+        data, identity = load_verified_data(args)
+        run(args, data, identity, deadline)
         exit_reason = "completed"
     except KeyboardInterrupt:
         exit_reason = "interrupted"

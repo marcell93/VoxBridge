@@ -48,6 +48,12 @@ Run in PowerShell from the repo:
 .\.venv-scratch\Scripts\python.exe scripts\local_scratch_train.py --input C:\VoxBridgeLab\input-1h.zip --output C:\VoxBridgeLab\scratch-v4 --threads 4 --probe-epochs 200 --train-epochs 48 --budget-minutes 180 --train-after-probe
 ```
 
+The trainer keeps a verified data tree under `<output>/verified-data` so
+resumes do not re-unzip the input archive. Mel features for each probe
+phase are cached beside the checkpoints. Optional tuning: `--probe-eval-every`
+(default 5), `--pilot-eval-every` (4), `--checkpoint-every` (1). Trainer
+code may change between resumes; recipe/data identity must not.
+
 The local trainer attempts nested 1, 4 and 16 real training clips,
 without consulting dev. Each stage must reach 100% nonempty streaming
 outputs, CER <=10% and WER <=30%. Otherwise it stops at the configured

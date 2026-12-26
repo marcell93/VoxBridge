@@ -7,7 +7,8 @@ import unittest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from local_scratch_train import AcousticModel, objective, passed, features
+from local_scratch_train import (AcousticModel, objective, passed, features, should_evaluate,
+                                 should_checkpoint, merge_checkpoint_config, STABLE_CONFIG_KEYS)
 from scratch_train_notify import summary_from_metrics
 from rioplatense_scratch import MELS, atomic_checkpoint, labels, ctc_append
 from scratch_learning_probe import uniform_path
@@ -55,6 +56,22 @@ class LocalScratchTests(unittest.TestCase):
         self.assertTrue(passed({"n":4,"nonempty":4,"errors":0,"wer_pct":10,"cer_pct":5}))
         self.assertFalse(passed({"n":4,"nonempty":3,"errors":0,"wer_pct":10,"cer_pct":5}))
         self.assertFalse(passed({"n":4,"nonempty":4,"errors":0,"wer_pct":99,"cer_pct":90}))
+
+    def test_eval_and_checkpoint_schedule(self):
+        self.assertTrue(should_evaluate(1, 50, 5))
+        self.assertFalse(should_evaluate(3, 50, 5))
+        self.assertTrue(should_evaluate(5, 50, 5))
+        self.assertTrue(should_evaluate(50, 50, 5))
+        self.assertTrue(should_checkpoint(5, 50, 5, evaluated=False, advanced=False))
+        self.assertFalse(should_checkpoint(3, 50, 5, evaluated=False, advanced=False))
+        self.assertTrue(should_checkpoint(3, 50, 10, evaluated=True, advanced=False))
+
+    def test_resume_allows_trainer_code_change(self):
+        saved = {k: f"v-{k}" for k in STABLE_CONFIG_KEYS}
+        saved["implementation_sha256"] = "old"
+        current = dict(saved)
+        current["implementation_sha256"] = "new"
+        merge_checkpoint_config(saved, current)
 
     def test_metrics_notification_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
