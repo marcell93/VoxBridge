@@ -161,12 +161,25 @@ def training_run(args):
     checkpoint = snapshot_download(repo_id=source, revision=revision,
                                    allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken"])
     processor = AutoProcessor.from_pretrained(checkpoint, local_files_only=True)
+    # Explicit continuation from independently verified merged weights.
+    # The processor always comes from the immutable original base.
+    warm = getattr(args, "warm_start", None)
+    warm_identity = getattr(args, "warm_identity", None)
+    if warm is not None:
+        if (not portable or not isinstance(warm_identity, dict) or
+            set(warm_identity) != {"archive_sha256", "checkpoint_files", "parent_arm"} or
+            not isinstance(warm_identity["archive_sha256"], str) or len(warm_identity["archive_sha256"]) != 64 or
+            tree_hash(Path(warm)) != warm_identity["checkpoint_files"] or not (Path(warm)/"config.json").is_file()):
+            raise ValueError("Warm-start checkpoint identity mismatch")
+    elif warm_identity is not None:
+        raise ValueError("Warm-start identity without model")
+    training_checkpoint = str(warm) if warm is not None else checkpoint
     args.work.mkdir(parents=True, exist_ok=True)
     research = getattr(args, "research", None)
     if research is not None:
         if (set(research) != {"augment", "lr_scale", "complete_budget"} or
             type(research["augment"]) is not bool or type(research["complete_budget"]) is not bool or
-            research["lr_scale"] not in (.5, 1., 2.)):
+            research["lr_scale"] not in (.25, .5, 1., 2.)):
             raise ValueError("Invalid research recipe")
     entries, blob = cache_rows(full + dev, processor, args.work / "domain.i16",
         augment_train_count=len(full) if research and research["augment"] else 0)
@@ -201,6 +214,8 @@ def training_run(args):
         if research:
             settings["research"] = {**research, "lr": lr, "epochs_requested": args.epochs,
                 "augmented_train_clips": sum(augmented_flags[:len(take)])}
+        if warm is not None:
+            settings["warm_start"] = warm_identity
         arm = args.output / label
         done = arm / "complete.json"
         if done.exists():
@@ -216,7 +231,7 @@ def training_run(args):
         arm.mkdir()
         torch.manual_seed(SEED)
         started = time.monotonic()
-        model = fit_adapter(checkpoint, processor, {"entries": domain_rows}, blob,
+        model = fit_adapter(training_checkpoint, processor, {"entries": domain_rows}, blob,
                 train_hours=None, dev_hours=dev_hours, replay_ratio=0., rank=args.rank,
                 lr=lr, batch_size=args.batch, max_steps=max_steps,
                 eval_every=min(args.eval_every, max_steps), patience=patience,

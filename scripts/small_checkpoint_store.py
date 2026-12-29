@@ -181,3 +181,45 @@ def smoke(factory, prefix, work):
     if digest(rebuilt) != digest(arc) or n < 2:
         raise ValueError("Storage smoke failed")
     return n
+
+
+def recover_full(factory, prefix, root, expected):
+    """Recover a committed private index and its exact immutable full model.
+
+    The compact adapter is independently checked against the merged archive.
+    A model whose compact adapter fails verification is not accepted.
+    """
+    if not SAFE.fullmatch(prefix):
+        raise ValueError("Invalid checkpoint prefix")
+    root.mkdir(parents=True, exist_ok=False)
+    idx=root/"index.zip"
+    factory().get(f"{prefix}-index.zip",idx)
+    index=read_index(idx)
+    archive=root/"full.zip"
+    restore_parts(factory,index,prefix,archive)
+    extracted=root/"checkpoint"
+    meta=unpack_checkpoint(archive,extracted,expected)
+    archive.unlink()
+    adapter=root/"adapter.zip"
+    factory().get(f"{prefix}-adapter.zip",adapter)
+    with zipfile.ZipFile(adapter) as z:
+        names={"base.json","complete.json","adapter.safetensors","adapter-receipt.json"}
+        if set(z.namelist())!=names or len(z.namelist())!=len(names):
+            raise ValueError("Invalid adapter inventory")
+        receipt=json.loads(z.read("adapter-receipt.json"))
+        for key,value in expected.items():
+            if receipt.get(key)!=value:
+                raise ValueError("Compact adapter lineage differs")
+        paths={"base.json":extracted/"base.json","complete.json":extracted/meta["stage"]/"complete.json",
+               "adapter.safetensors":extracted/meta["stage"]/"adapter.safetensors"}
+        if set(receipt["files"])!=set(paths):
+            raise ValueError("Compact adapter checksum inventory differs")
+        for name,path in paths.items():
+            h=hashlib.sha256()
+            with z.open(name) as f:
+                for block in iter(lambda:f.read(1024*1024),b""):
+                    h.update(block)
+            if h.hexdigest()!=receipt["files"][name] or h.hexdigest()!=digest(path):
+                raise ValueError("Compact/full checkpoint content differs")
+    adapter.unlink()
+    return extracted, index["sha256"], meta
