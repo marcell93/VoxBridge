@@ -1,0 +1,175 @@
+name: TinyASR native matched research (private, free CPU)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/tinyasr_native.py'
+      - 'scripts/tinyasr_research.py'
+      - 'tests/test_tinyasr_research.py'
+      - '.github/workflows/tinyasr-matched-research.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx
+      - run: python -m unittest discover -s tests -p 'test_tinyasr_research.py' -v
+  benchmark:
+    needs: tests
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'tinyasr-matched-run-v1' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning' &&
+      vars.COLAB_FREE_CONFIRMED == 'true' &&
+      vars.COLAB_REAL_TRAINING_CONFIRMED == 'true'
+    concurrency:
+      group: voxbridge-tinyasr-matched-v1
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned official TinyASR Rust C API and SHA-verified Spanish/English INT4 weights
+        run: |
+          set -euo pipefail
+          source="$RUNNER_TEMP/tinyasr-src"
+          git init "$source"
+          git -C "$source" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$source" config remote.origin.promisor true
+          git -C "$source" config remote.origin.partialclonefilter blob:none
+          git -C "$source" sparse-checkout set src include
+          git -C "$source" fetch --depth=1 --filter=blob:none origin c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          git -C "$source" checkout --detach FETCH_HEAD
+          test "$(git -C "$source" rev-parse HEAD)" = c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          cargo --version
+          cargo rustc --manifest-path "$source/Cargo.toml" --release --features c-api --lib --crate-type cdylib --target-dir "$RUNNER_TEMP/tiny-build"
+          test -f "$RUNNER_TEMP/tiny-build/release/libtinyasr.so"
+          mkdir "$RUNNER_TEMP/tiny-models"
+          cd "$RUNNER_TEMP/tiny-models"
+          curl -fL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 180 -o en-es-it-pt.tzf.gz https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz
+          curl -fL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 180 -o silero_vad.onnx.gz https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
+          sha256sum --check <<'EOF'
+          7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20  en-es-it-pt.tzf.gz
+          4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13  silero_vad.onnx.gz
+          EOF
+          gzip -d en-es-it-pt.tzf.gz silero_vad.onnx.gz
+      - name: Same pinned Moonshine CPU/export stack as round 4
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg util-linux
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Real native streaming smoke (silence only, no private data or credential)
+        run: |
+          python scripts/tinyasr_research.py --mode smoke --library "$RUNNER_TEMP/tiny-build/release/libtinyasr.so" --tiny-models "$RUNNER_TEMP/tiny-models"
+      - name: Verify private dev corpus and export verified Moonshine models
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set -euo pipefail
+          if ! python scripts/tinyasr_research.py --mode prepare --root "$RUNNER_TEMP/tiny-eval" --upstream "$RUNNER_TEMP/moonshine" >"$RUNNER_TEMP/private-prepare.log" 2>&1; then
+            echo "Private input/checkpoint verification or export failed (raw logs withheld)."
+            exit 1
+          fi
+          echo "Verified 266 dev clips and original/F/G/J Moonshine exports. Training data discarded locally."
+      - name: Offline matched streaming replays, private rows, aggregate-only output
+        run: |
+          set +e
+          # No Drive credential in this step. Fresh network namespace and
+          # unprivileged runner identity keep inference offline with no secrets.
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env -i HOME="$HOME" PATH="$PATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+            HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false \
+            "$(command -v python)" scripts/tinyasr_research.py --mode evaluate --root "$RUNNER_TEMP/tiny-eval" \
+            --library "$RUNNER_TEMP/tiny-build/release/libtinyasr.so" --tiny-models "$RUNNER_TEMP/tiny-models" \
+            --output "$RUNNER_TEMP/tinyasr-aggregate.json" >"$RUNNER_TEMP/private-eval.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/tinyasr-aggregate.json" ]]; then cat "$RUNNER_TEMP/tinyasr-aggregate.json"; else echo "Offline replay did not start; private logs withheld."; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tinyasr-matched-aggregate
+          path: ${{ runner.temp }}/tinyasr-aggregate.json
+          if-no-files-found: ignore
+          retention-days: 14
+  report:
+    needs: [tests, benchmark]
+    if: >-
+      always() &&
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'tinyasr-matched-run-v1' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: tinyasr-matched-aggregate
+          path: ${{ runner.temp }}/tinyasr-results
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs=require('fs'),path=require('path');
+            const fmt=(x,n=2)=>Number.isFinite(x)?x.toFixed(n):'n/a';
+            const lines=['## Official TinyASR INT4 vs Moonshine Small — matched streaming',
+              `[Workflow run](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              'Private Rioplatense dev; CPU only; no paid API; no deployment approval.'];
+            try {
+              const r=JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP,'tinyasr-results','tinyasr-aggregate.json'),'utf8'));
+              if(r.schema!==1||r.not_a_deployment_approval!==true)throw Error('unexpected report');
+              lines.push(`Status: **${r.status}**, phase ${r.phase??'preflight'}, wall minutes ${fmt(r.wall_seconds/60)}.`);
+              for(const rep of r.repeats||[]){
+                lines.push('',`### ${rep.mode} replay ${rep.repeat}`,
+                  '| Model | WER % | Nonempty | First partial p95 ms | First final p95 ms | All text p95 ms | Compute p95 ms | RTF p95 | Critical | Finals ≤700ms | Runtime MiB | Load ms | Peak RSS MiB |',
+                  '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
+                for(const [k,m] of Object.entries(rep.metrics)){
+                  lines.push(`| ${k} | ${fmt(m.wer_pct)} | ${m.nonempty}/${m.n} | ${fmt(m.p95_first_partial_ms)} | ${fmt(m.p95_first_final_ms)} | ${fmt(m.p95_all_text_ms)} | ${fmt(m.p95_compute_ms)} | ${fmt(m.rtf_p95,3)} | ${m.critical_lexical_mismatches} | ${m.final_within_700ms} | ${fmt(m.runtime_bytes/1048576)} | ${fmt(m.load_ms)} | ${fmt(m.peak_rss_kib/1024)} |`);
+                }
+                for(const [k,gs] of Object.entries(rep.comparisons||{}))for(const [baseline,g] of Object.entries(gs))
+                  lines.push(`- ${k} vs ${baseline}: gain ${fmt(g.wer_gain_pp)} pp, paired CI [${fmt(g.bootstrap.low_pp)}, ${fmt(g.bootstrap.high_pp)}], strict ${g.strict_pass?'pass':'fail'}.`);
+              }
+              for(const [mode,cs] of Object.entries(r.pooled||{})){
+                lines.push('',`### ${mode} clustered paired results`);
+                for(const [cand,refs] of Object.entries(cs))for(const [ref,v] of Object.entries(refs))
+                  lines.push(`- ${cand} vs ${ref}: gain ${fmt(v.gain.point_pp)} pp [${fmt(v.gain.low_pp)}, ${fmt(v.gain.high_pp)}]; strict ${v.strict_all_repeats?'pass':'fail'}; speed + non-inferiority ${v.speed_noninferior_all_repeats?'pass':'fail'}.`);
+              }
+              lines.push('First-partial/final values are relative to the last speech sample (negative = earlier). Forced finish includes 600 ms silence; not whole conversation latency. Model load includes local hashes, process RSS includes Python and input buffers. No private rows or weights published.');
+            } catch{lines.push('No aggregate report. Check the job conclusion (build, native smoke, private preparation or offline replay).');}
+            const body=lines.join('\n');
+            await core.summary.addRaw(body).write();
+            await github.rest.issues.createComment({...context.repo,issue_number:context.issue.number,body});
