@@ -31,13 +31,34 @@ def read_jsonl(path):
     return rows
 
 
-def cache_rows(rows, processor, dest):
+def augment_pcm(pcm, index):
+    """Deterministic train-only PCM perturbation; never modifies references or dev.
+    
+    40% of clips receive gain, simulated channel smoothing, or low-level noise.
+    Duration is unchanged so the original train/dev boundaries remain exact.
+    """
+    import numpy as np
+    rng = np.random.default_rng(SEED + index)
+    if rng.random() >= .4:
+        return pcm, False
+    x = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+    if rng.random() < .5:
+        x = np.convolve(x, np.array([.2,.6,.2],dtype=np.float32), mode="same")
+    x *= rng.uniform(.65, 1.25)
+    rms = np.sqrt(np.mean(x*x))
+    if rms > 0:
+        snr = rng.uniform(18, 32)
+        x += rng.normal(0, rms * 10**(-snr/20), size=len(x))
+    return np.clip(np.rint(x), -32768, 32767).astype("<i2").tobytes(), True
+
+
+def cache_rows(rows, processor, dest, *, augment_train_count=0):
     import numpy as np
     from moonshine_voice.lora import encode_text
 
     entries, offset = [], 0
     with dest.open("wb") as f:
-        for row in rows:
+        for index, row in enumerate(rows):
             with wave.open(row["audio"], "rb") as wav:
                 if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getcomptype()) != (RATE, 1, 2, "NONE"):
                     raise ValueError("Non-PCM16 training input")
@@ -48,9 +69,16 @@ def cache_rows(rows, processor, dest):
             tokens = encode_text(processor, row["text"])
             if len(tokens) > 512:
                 raise ValueError("Transcript exceeds safe token cap")
-            # Input is already PCM16; preserve it exactly, don't re-quantize.
+            # Default path preserves PCM exactly. Only an explicit research
+            # arm may augment verified TRAIN rows; dev is byte-identical.
+            changed = False
+            if index < augment_train_count:
+                pcm, changed = augment_pcm(pcm, index)
             f.write(pcm)
-            entries.append({"offset": offset, "samples": samples, "tokens": tokens})
+            entry = {"offset": offset, "samples": samples, "tokens": tokens}
+            if augment_train_count:
+                entry["augmented"] = changed
+            entries.append(entry)
             offset += samples
     return entries, np.memmap(dest, dtype="<i2", mode="r", shape=(offset,))
 
@@ -133,8 +161,29 @@ def training_run(args):
     checkpoint = snapshot_download(repo_id=source, revision=revision,
                                    allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken"])
     processor = AutoProcessor.from_pretrained(checkpoint, local_files_only=True)
+    # Explicit continuation from independently verified merged weights.
+    # The processor always comes from the immutable original base.
+    warm = getattr(args, "warm_start", None)
+    warm_identity = getattr(args, "warm_identity", None)
+    if warm is not None:
+        if (not portable or not isinstance(warm_identity, dict) or
+            set(warm_identity) != {"archive_sha256", "checkpoint_files", "parent_arm"} or
+            not isinstance(warm_identity["archive_sha256"], str) or len(warm_identity["archive_sha256"]) != 64 or
+            tree_hash(Path(warm)) != warm_identity["checkpoint_files"] or not (Path(warm)/"config.json").is_file()):
+            raise ValueError("Warm-start checkpoint identity mismatch")
+    elif warm_identity is not None:
+        raise ValueError("Warm-start identity without model")
+    training_checkpoint = str(warm) if warm is not None else checkpoint
     args.work.mkdir(parents=True, exist_ok=True)
-    entries, blob = cache_rows(full + dev, processor, args.work / "domain.i16")
+    research = getattr(args, "research", None)
+    if research is not None:
+        if (set(research) != {"augment", "lr_scale", "complete_budget"} or
+            type(research["augment"]) is not bool or type(research["complete_budget"]) is not bool or
+            research["lr_scale"] not in (.25, .5, 1., 2.)):
+            raise ValueError("Invalid research recipe")
+    entries, blob = cache_rows(full + dev, processor, args.work / "domain.i16",
+        augment_train_count=len(full) if research and research["augment"] else 0)
+    augmented_flags = [row.pop("augmented", False) for row in entries]
     dev_entries = entries[len(full):]
     packages = {k: version(k) for k in ("moonshine-voice", "torch", "transformers")}
     completed = []
@@ -149,6 +198,11 @@ def training_run(args):
             raise RuntimeError("Upstream dev selection changed; refusing to train")
         steps_per_epoch, max_steps, patience = training_budget(
             len(take), args.batch, args.epochs, args.max_steps, args.eval_every)
+        lr = default_lr("lora", args.sites)
+        if research:
+            lr *= research["lr_scale"]
+            if research["complete_budget"]:
+                patience = max(patience, math.ceil(max_steps / min(args.eval_every, max_steps)) + 1)
         settings = {"base_repo": source, "revision": revision, "stage": label,
                     "stage_sha256": data["stages"][label]["sha256"],
                     "dev_sha256": stage_fingerprint(dev),
@@ -157,6 +211,11 @@ def training_run(args):
                     "rank": args.rank, "max_steps": max_steps, "steps_per_epoch": steps_per_epoch,
                     "patience": patience, "device": args.device,
                     "packages": packages, "trainer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "replay": "none (no approved Spanish general replay configured)"}
+        if research:
+            settings["research"] = {**research, "lr": lr, "epochs_requested": args.epochs,
+                "augmented_train_clips": sum(augmented_flags[:len(take)])}
+        if warm is not None:
+            settings["warm_start"] = warm_identity
         arm = args.output / label
         done = arm / "complete.json"
         if done.exists():
@@ -172,9 +231,9 @@ def training_run(args):
         arm.mkdir()
         torch.manual_seed(SEED)
         started = time.monotonic()
-        model = fit_adapter(checkpoint, processor, {"entries": domain_rows}, blob,
+        model = fit_adapter(training_checkpoint, processor, {"entries": domain_rows}, blob,
                 train_hours=None, dev_hours=dev_hours, replay_ratio=0., rank=args.rank,
-                lr=default_lr("lora", args.sites), batch_size=args.batch, max_steps=max_steps,
+                lr=lr, batch_size=args.batch, max_steps=max_steps,
                 eval_every=min(args.eval_every, max_steps), patience=patience,
                 warmup=min(100, max(1, max_steps // 10)), seed=SEED, device=args.device,
                 sites=args.sites, output_dir=arm, tag=f"es-{args.size}-{label}",

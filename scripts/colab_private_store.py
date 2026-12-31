@@ -130,7 +130,7 @@ def credentials_service(raw):
     return PrivateStore(build("drive", "v3", credentials=creds, cache_discovery=False), data["folder_id"])
 
 
-def authorize(client, output):
+def authorize(client, output, existing_folder=None):
     from google_auth_oauthlib.flow import InstalledAppFlow
     from googleapiclient.discovery import build
     if output.exists():
@@ -140,9 +140,17 @@ def authorize(client, output):
     if not creds.refresh_token or set(creds.granted_scopes or creds.scopes or []) != {SCOPE}:
         raise ValueError("Dedicated Drive scope required")
     service = build("drive", "v3", credentials=creds, cache_discovery=False)
-    folder = service.files().create(body={"name":"VoxBridge remote lab", "mimeType": FOLDER_MIME},
-                                    fields="id").execute()["id"]
-    PrivateStore(service, folder)
+    if existing_folder:
+        # Renew the same desktop client and same owner-only folder. Never create
+        # or migrate storage implicitly during a credential refresh.
+        folder = existing_folder
+        store = PrivateStore(service, folder)
+        if not store.find("input-8h.zip"):
+            raise ValueError("Existing private 8h dataset was not found; no new credential written")
+    else:
+        folder = service.files().create(body={"name":"VoxBridge remote lab", "mimeType": FOLDER_MIME},
+                                        fields="id").execute()["id"]
+        PrivateStore(service, folder)
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"client_id":creds.client_id,"client_secret":creds.client_secret,
@@ -154,5 +162,7 @@ if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client",type=Path,required=True)
     parser.add_argument("--output",type=Path,required=True)
+    parser.add_argument("--existing-folder",help="Renew the same private Drive folder; no creation or migration")
     args=parser.parse_args()
-    authorize(args.client,args.output)
+    authorize(args.client,args.output,args.existing_folder)
+

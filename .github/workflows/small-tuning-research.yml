@@ -1,0 +1,273 @@
+name: Small adaptation and latency tuning (private, free CPU)
+on:
+  pull_request:
+    branches: [main]
+    # Archived training campaign: preserve test coverage, no live label-triggered training.
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'scripts/small_tuning_research.py'
+      - 'scripts/small_checkpoint_store.py'
+      - 'scripts/small_latency_research.py'
+      - 'scripts/train_rioplatense.py'
+      - 'scripts/local_streaming_asr.py'
+      - 'tests/test_small_tuning.py'
+      - '.github/workflows/small-tuning-research.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client
+      - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: |
+          python -m unittest discover -s tests -p 'test_small*.py' -v
+          python -m unittest discover -s tests -p 'test_asr_research.py' -v
+          python -m unittest discover -s tests -p 'test_colab*.py' -v
+  storage:
+    needs: tests
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-tuning-run-v3' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client google-auth
+      - name: Real private adapter and sharded checkpoint readback (synthetic bytes only)
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_tuning_research.py --arm storage-smoke --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --commit "$(git rev-parse HEAD)" --metrics-output "$RUNNER_TEMP/small-storage-smoke.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/small-storage-smoke.json" ]]; then cat "$RUNNER_TEMP/small-storage-smoke.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-tuning-public-storage
+          path: ${{ runner.temp }}/small-storage-smoke.json
+          if-no-files-found: ignore
+          retention-days: 14
+  tune:
+    needs: storage
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-tuning-run-v3' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - arm: a-epochs2
+            timeout: 240
+          - arm: b-epochs4
+            timeout: 350
+          - arm: c-rank8
+            timeout: 350
+          - arm: d-rank16
+            timeout: 350
+          - arm: e-both
+            timeout: 350
+          - arm: f-augment
+            timeout: 350
+          - arm: g-lrhalf
+            timeout: 350
+    concurrency:
+      group: voxbridge-small-tuning-v3-${{ matrix.arm }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    env:
+      ARM: ${{ matrix.arm }}
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned native CPU stack
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Train, privately persist, and match repeated native replay
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_tuning_research.py --arm "$ARM" --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --commit "$(git rev-parse HEAD)" --upstream "$RUNNER_TEMP/moonshine" \
+            --metrics-output "$RUNNER_TEMP/small-$ARM.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/small-$ARM.json" ]]; then cat "$RUNNER_TEMP/small-$ARM.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-tuning-public-${{ matrix.arm }}
+          path: ${{ runner.temp }}/small-${{ matrix.arm }}.json
+          if-no-files-found: ignore
+          retention-days: 14
+  latency:
+    needs: storage
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-tuning-run-v3' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    concurrency:
+      group: voxbridge-small-latency-v3
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned native CPU stack
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Matched unpaced and paced streaming cadence
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_latency_research.py --upstream "$RUNNER_TEMP/moonshine" \
+            --metrics-output "$RUNNER_TEMP/small-latency.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/small-latency.json" ]]; then cat "$RUNNER_TEMP/small-latency.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-tuning-public-latency
+          path: ${{ runner.temp }}/small-latency.json
+          if-no-files-found: ignore
+          retention-days: 14
+  report:
+    needs: [tests, storage, tune, latency]
+    if: >-
+      always() && github.event.action == 'labeled' &&
+      github.event.label.name == 'small-tuning-run-v3' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: small-tuning-public-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/reports
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs=require('fs'),path=require('path');
+            const fmt=(x,n=2)=>Number.isFinite(x)?x.toFixed(n):'n/a';
+            const arms=['a-epochs2','b-epochs4','c-rank8','d-rank16','e-both','f-augment','g-lrhalf'];
+            const configs=['default','chunk50-update100','chunk100-update100','chunk200-update200'];
+            const lines=['## Moonshine Small tuning v3: aggregate report',
+              `[Workflow run](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              'Free CPU; private weights; dev only; no paid inference, no Scratch, no deployment approval.'];
+            function read(arm) {
+              const r=JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP,'reports',`small-${arm}.json`),'utf8'));
+              if(r.schema!==1||r.arm!==arm||r.not_a_deployment_approval!==true||!['complete','error','in-progress'].includes(r.status))throw Error('invalid');
+              return r;
+            }
+            try{const r=read('storage-smoke');lines.push(`Private storage smoke: **${r.status}**, verified parts ${fmt(r.checkpoint_parts,0)}.`);}
+            catch{lines.push('No verified storage smoke report; tuning requires a successful smoke.');}
+            const headers=['| Model | WER % | Nonempty | p95 compute ms | p95 first-final ms | Critical | Finals ≤700ms | RTF p95 |','|---|---:|---:|---:|---:|---:|---:|---:|'];
+            function row(k,m){return `| ${k} | ${fmt(m.wer_pct)} | ${fmt(m.nonempty,0)}/${fmt(m.n,0)} | ${fmt(m.p95_compute_ms)} | ${fmt(m.p95_first_final_ms)} | ${fmt(m.critical_lexical_mismatches,0)} | ${fmt(m.final_within_700ms,0)} | ${fmt(m.rtf_p95,3)} |`;}
+            for(const arm of arms){
+              lines.push('',`### ${arm}`);
+              try{
+                const r=read(arm);
+                lines.push(`Status: **${r.status}**; wall ${fmt(r.wall_seconds/60)} min; adapter readback ${r.adapter_readback===true}; full readback ${r.private_readback===true}; parts ${fmt(r.checkpoint_parts,0)}.`);
+                if(r.training)lines.push(`Training ${fmt(r.training.seconds/60)} min; steps ${fmt(r.training.steps,0)}/${fmt(r.training.steps_expected,0)}; best step ${fmt(r.training.best_step,0)}; LR ${fmt(r.training.learning_rate,7)}; augmented clips ${fmt(r.training.augmented_train_clips,0)}; loss ${fmt(r.training.baseline_dev_loss,4)} → ${fmt(r.training.best_dev_loss,4)}.`);
+                for(const [i,rep] of (r.repeats||[]).slice(0,2).entries()){
+                  lines.push('',`Repeat ${i+1}`,...headers);
+                  for(const k of ['base','incumbent','candidate']) lines.push(row(k,rep.metrics[k]));
+                  for(const k of ['against_base','against_incumbent']){
+                    const g=rep[k];
+                    lines.push(`- ${k}: gain ${fmt(g.wer_gain_pp)} pp; paired clip bootstrap 95% [${fmt(g.bootstrap.low_pp)}, ${fmt(g.bootstrap.high_pp)}] pp; strict ${g.strict_pass===true?'pass':'fail'}.`);
+                  }
+                }
+                lines.push(`Overall strict gate: **${r.strict_pass===true?'pass':'not passed'}**.`);
+              }catch{lines.push('No completed aggregate report; inspect workflow job conclusion.');}
+            }
+            lines.push('','### Streaming cadence research (1h incumbent)');
+            try{
+              const r=read('latency');lines.push(`Status: **${r.status}**; ${fmt(r.wall_seconds/60)} min.`);
+              for(const [i,rep] of (r.repeats||[]).slice(0,2).entries()){
+                lines.push('',`Unpaced repeat ${i+1}`,...headers);
+                for(const k of configs)lines.push(row(k,rep.metrics[k]));
+              }
+              for(const [i,rep] of (r.paced||[]).slice(0,2).entries()){
+                lines.push('',`Paced repeat ${i+1}`,...headers);
+                for(const k of ['default',rep.candidate])if(configs.includes(k))lines.push(row(k,rep.metrics[k]));
+              }
+              lines.push(`Paced confirmation: ${r.paced_confirmed===true?'pass':'not passed'}.`);
+            }catch{lines.push('No verified latency report.');}
+            lines.push('','Compare timing only on the same runner. Development model selection, not a sealed test; first-final is not conversation end-to-end latency.');
+            const body=lines.join('\n');
+            await core.summary.addRaw(body).write();
+            await github.rest.issues.createComment({...context.repo,issue_number:context.issue.number,body});

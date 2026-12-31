@@ -1,0 +1,347 @@
+name: Small continuation v4 (private, free CPU)
+on:
+  pull_request:
+    branches: [main]
+    # Archived training campaign: preserve test coverage, no live label-triggered training.
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'scripts/small_v4_research.py'
+      - 'scripts/small_checkpoint_store.py'
+      - 'scripts/train_rioplatense.py'
+      - 'tests/test_small_v4.py'
+      - '.github/workflows/small-continuation-v4.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client
+      - run: python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: |
+          python -m unittest discover -s tests -p 'test_small*.py' -v
+          python -m unittest discover -s tests -p 'test_asr_research.py' -v
+          python -m unittest discover -s tests -p 'test_colab*.py' -v
+  storage:
+    needs: tests
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-continuation-run-v4' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client google-auth
+      - name: Run private research (aggregate results only)
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_v4_research.py --mode storage  --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --commit "$(git rev-parse HEAD)" --metrics-output "$RUNNER_TEMP/v4-storage.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/v4-storage.json" ]]; then cat "$RUNNER_TEMP/v4-storage.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-v4-public-storage
+          path: ${{ runner.temp }}/v4-storage.json
+          if-no-files-found: ignore
+          retention-days: 14
+  train:
+    needs: storage
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-continuation-run-v4' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        arm: [h-g-low, i-g-augment, j-f-low]
+    concurrency:
+      group: small-v4-train-${{ matrix.arm }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned native CPU stack
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Run private research (aggregate results only)
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_v4_research.py --mode train --arm "${{ matrix.arm }}" --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --commit "$(git rev-parse HEAD)" --metrics-output "$RUNNER_TEMP/v4-${{ matrix.arm }}.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/v4-${{ matrix.arm }}.json" ]]; then cat "$RUNNER_TEMP/v4-${{ matrix.arm }}.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-v4-public-${{ matrix.arm }}
+          path: ${{ runner.temp }}/v4-${{ matrix.arm }}.json
+          if-no-files-found: ignore
+          retention-days: 14
+  evaluate_old:
+    needs: storage
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-continuation-run-v4' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    concurrency:
+      group: small-v4-evaluate-old
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned native CPU stack
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Run private research (aggregate results only)
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_v4_research.py --mode evaluate-old  --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --commit "$(git rev-parse HEAD)" --upstream "$RUNNER_TEMP/moonshine" --metrics-output "$RUNNER_TEMP/v4-evaluate-old.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/v4-evaluate-old.json" ]]; then cat "$RUNNER_TEMP/v4-evaluate-old.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-v4-public-evaluate-old
+          path: ${{ runner.temp }}/v4-evaluate-old.json
+          if-no-files-found: ignore
+          retention-days: 14
+  latency:
+    needs: storage
+    if: >-
+      github.event.action == 'labeled' &&
+      github.event.label.name == 'small-continuation-run-v4' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    concurrency:
+      group: small-v4-latency
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned native CPU stack
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Run private research (aggregate results only)
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_v4_research.py --mode latency  --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --commit "$(git rev-parse HEAD)" --upstream "$RUNNER_TEMP/moonshine" --metrics-output "$RUNNER_TEMP/v4-latency.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/v4-latency.json" ]]; then cat "$RUNNER_TEMP/v4-latency.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-v4-public-latency
+          path: ${{ runner.temp }}/v4-latency.json
+          if-no-files-found: ignore
+          retention-days: 14
+  evaluate_new:
+    needs: [storage, train]
+    if: >-
+      always() && needs.storage.result == 'success' && github.event.action == 'labeled' &&
+      github.event.label.name == 'small-continuation-run-v4' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    concurrency:
+      group: small-v4-evaluate-new
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pinned native CPU stack
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 ffmpeg
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'moonshine-voice[finetune]==0.1.6' 'transformers==5.15.0' 'onnx-shrink-ray==0.0.11' 'onnxruntime>=1.23,<2'
+          git clone --filter=blob:none https://github.com/moonshine-ai/moonshine.git "$RUNNER_TEMP/moonshine"
+          git -C "$RUNNER_TEMP/moonshine" checkout --detach d8d8fa29d05ca67441a7719e70099f9f48917a93
+      - name: Run private research (aggregate results only)
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set +e
+          python scripts/small_v4_research.py --mode evaluate-new  --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --commit "$(git rev-parse HEAD)" --upstream "$RUNNER_TEMP/moonshine" --metrics-output "$RUNNER_TEMP/v4-evaluate-new.json" >"$RUNNER_TEMP/private.log" 2>&1
+          result=$?
+          if [[ -f "$RUNNER_TEMP/v4-evaluate-new.json" ]]; then cat "$RUNNER_TEMP/v4-evaluate-new.json"; fi
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: small-v4-public-evaluate-new
+          path: ${{ runner.temp }}/v4-evaluate-new.json
+          if-no-files-found: ignore
+          retention-days: 14
+  report:
+    needs: [tests, storage, train, evaluate_old, evaluate_new, latency]
+    if: >-
+      always() && github.event.action == 'labeled' &&
+      github.event.label.name == 'small-continuation-run-v4' &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: small-v4-public-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/reports
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs=require('fs'),path=require('path');
+            const fmt=(x,n=2)=>Number.isFinite(x)?x.toFixed(n):'n/a';
+            const lines=['## Moonshine Small continuation v4: aggregate report',
+              `[Workflow run](https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              'Free CPU; private checkpoints; development evidence only; no deployment approval.'];
+            const names=['storage','h-g-low','i-g-augment','j-f-low','evaluate-old','evaluate-new','latency'];
+            const table=['| Model / CPU budget | WER % | p95 compute ms | p95 first-final ms | Critical | Finals ≤700 ms | RTF p95 |','|---|---:|---:|---:|---:|---:|---:|'];
+            const row=(k,m)=>`| ${k} | ${fmt(m.wer_pct)} | ${fmt(m.p95_compute_ms)} | ${fmt(m.p95_first_final_ms)} | ${fmt(m.critical_lexical_mismatches,0)} | ${fmt(m.final_within_700ms,0)} | ${fmt(m.rtf_p95,3)} |`;
+            for(const name of names){
+              lines.push('',`### ${name}`);
+              try{
+                const r=JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP,'reports',`v4-${name}.json`),'utf8'));
+                if(r.schema!==1||r.not_a_deployment_approval!==true)throw Error('invalid');
+                lines.push(`Status: **${r.status}**; phase ${r.phase}; wall ${fmt(r.wall_seconds/60)} min.`);
+                if(r.training)lines.push(`Training ${fmt(r.training.seconds/60)} min; steps ${r.training.steps}/${r.training.steps_expected}; best step ${r.training.best_step}; LR ${fmt(r.training.learning_rate,7)}; augmented clips ${r.training.augmented_train_clips}; adapter readback ${r.adapter_readback===true}; full readback ${r.private_readback===true}.`);
+                if(r.recoveries)for(const [k,v] of Object.entries(r.recoveries))lines.push(`- ${k}: readback ${v.readback}; steps ${v.steps??'n/a'}/${v.expected_steps??'n/a'}${v.error_type?' (recovery/export failed)':''}.`);
+                for(const [i,rep] of (r.repeats||[]).entries()){
+                  lines.push('',`Repeat ${i+1}`,...table);
+                  for(const [k,m] of Object.entries(rep.metrics))lines.push(row(k,m));
+                  for(const [k,gs] of Object.entries(rep.comparisons||{}))for(const [base,g] of Object.entries(gs))lines.push(`- ${k} vs ${base}: ${fmt(g.wer_gain_pp)} pp; CI [${fmt(g.bootstrap.low_pp)}, ${fmt(g.bootstrap.high_pp)}]; strict ${g.strict_pass?'pass':'fail'}.`);
+                  for(const [k,g] of Object.entries(rep.gates||{}))lines.push(`- CPU budget ${k}: ${g.pass?'pass':'fail'}; p95 gain ${fmt(g.p95_gain_ms)} ms.`);
+                }
+                for(const [k,gs] of Object.entries(r.pooled||{}))for(const [base,g] of Object.entries(gs))lines.push(`- Pooled clip-clustered ${k} vs ${base}: ${fmt(g.point_pp)} pp [${fmt(g.low_pp)}, ${fmt(g.high_pp)}].`);
+                for(const [k,v] of Object.entries(r.strict_pass||{}))lines.push(`- ${k} overall strict gate: **${v?'pass':'not passed'}**.`);
+                for(const [i,rep] of (r.paced||[]).entries()){
+                  lines.push('',`Paced repeat ${i+1}`,...table);
+                  for(const [k,m] of Object.entries(rep.metrics))lines.push(row(k,m));
+                }
+                if(name==='latency')lines.push(`Paced confirmation: ${r.paced_confirmed?'pass':'not passed'}.`);
+              }catch{lines.push('No verified aggregate report; inspect job conclusion.');}
+            }
+            lines.push('','Compare latency only on the same runner. First-final is not full translation latency. Sealed test and production defaults remain untouched.');
+            const body=lines.join('\n');
+            await core.summary.addRaw(body).write();
+            await github.rest.issues.createComment({...context.repo,issue_number:context.issue.number,body});
