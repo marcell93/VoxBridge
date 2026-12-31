@@ -21,7 +21,11 @@ inference faster.
   and its [training guide](https://huggingface.co/TelegramMessenger/TinyASR/blob/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/train/README.md).
 - Multilingual en-es-it-pt pack; original FP32 Zipformer, not Zapformer or
   dequantized runtime weights. Exact checkpoint SHA-256 and tokenizer sizes are
-  checked; official training config is reconciled with the pack config. No
+  checked; official training config is reconciled with the pack config.
+  Public Safetensors header inspection confirmed a stateless RNN-T decoder
+  (4,128 vocabulary rows with 512-dimensional decoder and joiner). The generic
+  example uses TDT/LSTM; disable those heads and use the exact six encoder-stack
+  dimensions from the released TZF3 model. No
   partial-weight fallback; strict initialization is required.
 - Official Zipformer launcher, trainer, and native mixed INT4/INT8 exporter.
   PyTorch/torchaudio 2.6.0 CUDA 12.4, matching k2 wheel, pinned Icefall source.

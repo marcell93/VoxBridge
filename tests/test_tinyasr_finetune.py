@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from tinyasr_finetune import launch, recipe, LANGS, FP32, REVISION, sha, write
+from tinyasr_finetune import launch, recipe, decoder_recipe, LANGS, FP32, REVISION, sha, write
 from tinyasr_campaign import name, validation
 
 class TinyASRTrainingTest(unittest.TestCase):
@@ -38,6 +38,17 @@ class TinyASRTrainingTest(unittest.TestCase):
             self.assertEqual(cfg["args"]["num-encoder-layers"],"2,2,3")
             self.assertEqual(cfg["args"]["use-bf16"],0)
             self.assertEqual(json.loads((p/"recipe.json").read_text()),cfg)
+    def test_exact_pack_is_stateless_rnnt_not_tdt_lstm(self):
+        cfg={"args":{"lstm-hidden":512,"tdt-durations":"0,1,2,3,4","tdt-simple-scale":0.2}}
+        runtime={"vocab":4128,"decoder_dim":512,"joiner_dim":512}
+        shapes={"decoder.embedding.weight":[4128,512],"decoder.conv.weight":[512,4,2],
+                "joiner.output_linear.weight":[4128,512]}
+        decoder_recipe(cfg,runtime,shapes)
+        self.assertEqual(cfg["args"]["lstm-hidden"],0)
+        self.assertEqual(cfg["args"]["tdt-durations"],"")
+        self.assertEqual(cfg["args"]["tdt-simple-scale"],0)
+        with self.assertRaises(ValueError):
+            decoder_recipe(cfg,runtime,{**shapes,"joiner.output_linear.weight":[4133,512]})
     def test_campaign_identity(self):
         self.assertEqual(name("1234-1",100),"tinyasr-100-1234-1")
         for key in ("../1","abc","123-1/secret","123"):

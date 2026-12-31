@@ -60,6 +60,27 @@ def download(root):
     return p, base
 
 
+
+def tensor_shapes(path):
+    """Read only the validated Safetensors JSON header, without torch or CUDA."""
+    with Path(path).open("rb") as f:
+        n=struct.unpack("<Q",f.read(8))[0]
+        if n>16*1024**2:raise ValueError("Unexpected safetensors header")
+        tensors=json.loads(f.read(n))
+    return {k:v["shape"] for k,v in tensors.items() if isinstance(v,dict) and "shape" in v}
+
+
+def decoder_recipe(original, runtime, shapes):
+    """The exact multilingual pack is stateless RNN-T, not the TDT/LSTM example."""
+    vocab,dim=runtime["vocab"],runtime["decoder_dim"]
+    if (shapes.get("decoder.embedding.weight")!=[vocab,dim] or
+            shapes.get("joiner.output_linear.weight")!=[vocab,runtime["joiner_dim"]] or
+            not shapes.get("decoder.conv.weight") or
+            any(k.startswith(("decoder.lstm.","decoder.rnn.")) for k in shapes)):
+        raise ValueError("Unexpected original stateless RNN-T tensors")
+    original["args"].update({"lstm-hidden":0,"tdt-durations":"","tdt-simple-scale":0.0})
+    return original
+
 def recipe(upstream, base, dest):
     """Use the official recipe and the pack's exact architecture parameters.
     
@@ -113,6 +134,7 @@ def recipe(upstream, base, dest):
             if "--"+opt not in flags:
                 raise ValueError("Upstream recipe does not expose original dimension: "+opt)
             original["args"][opt]=runtime[field]
+        decoder_recipe(original,runtime,tensor_shapes(base/"model.safetensors"))
     # NVIDIA T4 has no native BF16 support. The official recipe defaults
     # to BF16 on newer cards; disable it for this bounded T4 recipe.
     original["args"]["use-bf16"]=0
@@ -167,10 +189,7 @@ def preflight(root):
     root.mkdir(parents=True,exist_ok=False)
     upstream,base=download(root)
     trainer=upstream/"train/zipformer_v9a/train.py"
-    with (base/"model.safetensors").open("rb") as f:
-        n=struct.unpack("<Q",f.read(8))[0]
-        if n>16*1024**2:raise ValueError("Unexpected safetensors header")
-        tensors=json.loads(f.read(n))
+    tensors=tensor_shapes(base/"model.safetensors")
     flags=[]
     for node in ast.walk(ast.parse(trainer.read_text())):
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and node.func.attr=="add_argument":
@@ -178,8 +197,8 @@ def preflight(root):
             if any(re.search(r"decoder|lstm|tdt|rnnt|transducer|encoder-dim|joiner|head-dim|downsampling|pos-dim|cnn-module",k) for k in keys):
                 default=next((ast.unparse(kw.value) for kw in node.keywords if kw.arg=="default"),None)
                 flags.append([keys,default])
-    print(json.dumps({"public_decoder_and_joiner_shapes":{k:v["shape"] for k,v in tensors.items()
-                  if k.startswith(("decoder.","joiner.","simple_am_proj.","simple_lm_proj.")) and isinstance(v,dict) and "shape" in v},
+    print(json.dumps({"public_decoder_and_joiner_shapes":{k:v for k,v in tensors.items()
+                  if k.startswith(("decoder.","joiner.","simple_am_proj.","simple_lm_proj."))},
                 "public_trainer_flags":flags},allow_nan=False),flush=True)
     config=recipe(upstream,base,root/"recipe.json")
     # Upstream dry-run does not read audio or initialize CUDA.
