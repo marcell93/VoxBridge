@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import struct
 import hashlib
 import json
 import os
@@ -88,6 +90,29 @@ def recipe(upstream, base, dest):
                 value = ",".join(map(str,value))
             if isinstance(value,(str,int,float)):
                 original["args"][key] = value
+    runtime=config.get("runtime_config",{})
+    if runtime:
+        if config.get("architecture")!="zipformer":
+            raise ValueError("Wrong checkpoint architecture")
+        if runtime["lang_size"]!=original["tokenizer_size"] or runtime["n_langs"]!=4:
+            raise ValueError("Wrong original language/tokenizer layout")
+        # The released pack has indexed encoder-stack settings in runtime_config.
+        # The upstream trainer must explicitly advertise every architecture flag.
+        trainer=(upstream/"train"/original["recipe"]/"train.py").read_text()
+        flags={node.value for node in ast.walk(ast.parse(trainer))
+               if isinstance(node,ast.Constant) and isinstance(node.value,str) and node.value.startswith("--")}
+        for field in ("num_encoder_layers","downsampling_factor","feedforward_dim","num_heads",
+                      "encoder_dim","query_head_dim","value_head_dim","pos_head_dim","cnn_module_kernel"):
+            values=[runtime[f"{field}.{i}"] for i in range(runtime["n_stacks"])]
+            opt=field.replace("_","-")
+            if "--"+opt not in flags:
+                raise ValueError("Upstream recipe does not expose original encoder dimension: "+opt)
+            original["args"][opt]=",".join(map(str,values))
+        for field,opt in (("pos_dim","pos-dim"),("decoder_dim","decoder-dim"),
+                          ("joiner_dim","joiner-dim"),("context","context-size")):
+            if "--"+opt not in flags:
+                raise ValueError("Upstream recipe does not expose original dimension: "+opt)
+            original["args"][opt]=runtime[field]
     # NVIDIA T4 has no native BF16 support. The official recipe defaults
     # to BF16 on newer cards; disable it for this bounded T4 recipe.
     original["args"]["use-bf16"]=0
@@ -141,6 +166,21 @@ def launch(upstream, base, config, work, icefall, steps, init, *, dry=False):
 def preflight(root):
     root.mkdir(parents=True,exist_ok=False)
     upstream,base=download(root)
+    trainer=upstream/"train/zipformer_v9a/train.py"
+    with (base/"model.safetensors").open("rb") as f:
+        n=struct.unpack("<Q",f.read(8))[0]
+        if n>16*1024**2:raise ValueError("Unexpected safetensors header")
+        tensors=json.loads(f.read(n))
+    flags=[]
+    for node in ast.walk(ast.parse(trainer.read_text())):
+        if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and node.func.attr=="add_argument":
+            keys=[a.value for a in node.args if isinstance(a,ast.Constant) and isinstance(a.value,str)]
+            if any(re.search(r"decoder|lstm|tdt|rnnt|transducer|encoder-dim|joiner|head-dim|downsampling|pos-dim|cnn-module",k) for k in keys):
+                default=next((ast.unparse(kw.value) for kw in node.keywords if kw.arg=="default"),None)
+                flags.append([keys,default])
+    print(json.dumps({"public_decoder_and_joiner_shapes":{k:v["shape"] for k,v in tensors.items()
+                  if k.startswith(("decoder.","joiner.","simple_am_proj.","simple_lm_proj.")) and isinstance(v,dict) and "shape" in v},
+                "public_trainer_flags":flags},allow_nan=False),flush=True)
     config=recipe(upstream,base,root/"recipe.json")
     # Upstream dry-run does not read audio or initialize CUDA.
     checked_run(launch(upstream,base,root/"recipe.json",root,root/"icefall",100,
