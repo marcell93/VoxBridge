@@ -88,6 +88,9 @@ def recipe(upstream, base, dest):
                 value = ",".join(map(str,value))
             if isinstance(value,(str,int,float)):
                 original["args"][key] = value
+    # NVIDIA T4 has no native BF16 support. The official recipe defaults
+    # to BF16 on newer cards; disable it for this bounded T4 recipe.
+    original["args"]["use-bf16"]=0
     write(dest, original)
     return original
 
@@ -144,7 +147,7 @@ def preflight(root):
                        base/"model.safetensors",dry=True),timeout=60)
     # Public-only recipe report, never private data or checkpoint bytes.
     print(json.dumps({"status":"official-dry-run","revision":REVISION,"fp32_sha256":FP32,
-          "recipe":config,"training_started":False},allow_nan=False))
+          "recipe":config,"original_model_config":json.loads((base/"config.json").read_text()),"training_started":False},allow_nan=False))
 
 
 def train(root, portable, icefall, steps, init=None, timeout=5400):

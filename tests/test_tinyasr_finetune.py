@@ -3,9 +3,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from tinyasr_finetune import launch, LANGS, FP32, REVISION, sha, write
+from tinyasr_finetune import launch, recipe, LANGS, FP32, REVISION, sha, write
 from tinyasr_campaign import name, validation
 
 class TinyASRTrainingTest(unittest.TestCase):
@@ -19,6 +21,23 @@ class TinyASRTrainingTest(unittest.TestCase):
         self.assertNotIn("--qat",cmd)
         with self.assertRaises(ValueError):
             launch(p,p,p,p,p,10,p)
+    def test_recipe_preserves_pack_and_disables_bf16_on_t4(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)
+            upstream=p/"official"; base=p/"pack"
+            (upstream/"train/recipes").mkdir(parents=True)
+            (base/"tokenizer/en").mkdir(parents=True)
+            (base/"tokenizer/en/tokenizer.model").touch()
+            write(base/"config.json",{"num_encoder_layers":[2,2,3],"use_bf16":True})
+            write(upstream/"train/recipes/zipformer_tdt.json",{"recipe":"zipformer_v9a","tokenizer_size":2048,
+                   "args":{"num-encoder-layers":"1,1","use-bf16":1}})
+            fake=SimpleNamespace(SentencePieceProcessor=lambda **kw: SimpleNamespace(get_piece_size=lambda:1024))
+            with patch.dict(sys.modules,{"sentencepiece":fake}):
+                cfg=recipe(upstream,base,p/"recipe.json")
+            self.assertEqual(cfg["tokenizer_size"],1024)
+            self.assertEqual(cfg["args"]["num-encoder-layers"],"2,2,3")
+            self.assertEqual(cfg["args"]["use-bf16"],0)
+            self.assertEqual(json.loads((p/"recipe.json").read_text()),cfg)
     def test_campaign_identity(self):
         self.assertEqual(name("1234-1",100),"tinyasr-100-1234-1")
         for key in ("../1","abc","123-1/secret","123"):

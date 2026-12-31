@@ -26,6 +26,7 @@ inference faster.
 - Official Zipformer launcher, trainer, and native mixed INT4/INT8 exporter.
   PyTorch/torchaudio 2.6.0 CUDA 12.4, matching k2 wheel, pinned Icefall source.
   GPU availability is mandatory; no CPU fallback or synthetic training claim.
+  BF16 is explicitly disabled for the T4.
 - Train/dev-only private, byte-verified portable Common Voice Rioplatense 8h
   corpus, 266 held-out-from-training development examples. No sealed test,
   no YouTube scraping, no paid API, no audio/transcripts exported.
@@ -85,3 +86,30 @@ the requested checkpoint, parameters demonstrably change, INT4 export
 succeeds, and private byte-identical readback is confirmed. Failed or
 skipped jobs are recorded as such. The PR receives the measured aggregate
 table automatically; no fabricated WER or GPU-time estimate.
+
+### First run — 2026-12-31
+
+[Actions run 52944730446](https://github.com/marcell93/VoxBridge/actions/runs/52944730446):
+four unit tests and the real HF FP32 checksum / upstream launcher dry-run
+passed. The private training controller failed with Google OAuth
+`RefreshError` before dataset download or allocation. No training steps,
+no trained checkpoint, no new WER, and no GPU runtime were created by
+that attempt. The OAuth external-testing credential may have expired;
+the underlying cause is not established by the exception alone.
+
+Renew storage with the **same Drive desktop OAuth client** and the
+existing private folder ID (the last component of the folder's URL).
+From the updated PR branch on your own machine, use a new output
+filename outside the repository:
+
+```powershell
+py -m pip install google-auth-oauthlib google-api-python-client httpx
+py scripts/colab_private_store.py --client "$HOME\Downloads\drive_client.json" --output "$HOME\Downloads\colab_storage_oauth_renewed.json" --existing-folder "YOUR_EXISTING_PRIVATE_FOLDER_ID"
+```
+
+This requires the original owner-only folder and verifies the existing
+`input-8h.zip`; it does not create or migrate data. Replace
+`COLAB_STORAGE_OAUTH_JSON` in GitHub Actions Secrets with that file's
+JSON. Never post the JSON or folder ID in the PR or chat. The existing
+Colab execution OAuth secret has not yet been tested by this run.
+Only retry the training label after successful reauthorization.

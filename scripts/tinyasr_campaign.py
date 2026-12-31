@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -162,7 +163,12 @@ def run_training(args,root):
     prefix=name(args.run_key,args.steps)
     if not COMMIT.fullmatch(args.commit):
         raise ValueError("Immutable source commit required")
-    store=storage()
+    try:
+        store=storage()
+    except Exception as exc:
+        if type(exc).__name__=="RefreshError":
+            print("Private Drive OAuth refresh failed before any allocation. Renew COLAB_STORAGE_OAUTH_JSON with the existing folder.",file=sys.stderr)
+        raise
     if store.find(prefix+"-index.zip"):
         raise ValueError("Immutable TinyASR campaign already exists")
     input_sha=store.get("input-8h.zip",root/"input.zip")
@@ -338,4 +344,7 @@ def main():
 
 
 if __name__=="__main__":
+    def interrupted(signum,frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,interrupted)
     raise SystemExit(main())
