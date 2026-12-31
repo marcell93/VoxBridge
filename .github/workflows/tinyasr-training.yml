@@ -1,0 +1,201 @@
+name: TinyASR only (free GPU adaptation and native CPU evaluation)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - 'scripts/tinyasr_*'
+      - 'tests/test_tinyasr_finetune.py'
+      - 'notebooks/voxbridge_tinyasr_training.ipynb'
+      - '.github/workflows/tinyasr-training.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -p test_tinyasr_finetune.py -v
+      - name: Official pinned FP32 and exact launcher dry-run (public only)
+        env:
+          HF_HUB_DISABLE_XET: '1'
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: |
+          python -m pip install huggingface_hub sentencepiece
+          python scripts/tinyasr_finetune.py --mode preflight --root "$RUNNER_TEMP/tinyasr-public-preflight"
+  train:
+    needs: tests
+    if: >-
+      github.event.action == 'labeled' &&
+      contains(fromJSON('["tinyasr-train-100","tinyasr-train-500","tinyasr-train-1500"]'), github.event.label.name) &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning' &&
+      vars.COLAB_FREE_CONFIRMED == 'true' &&
+      vars.COLAB_REAL_TRAINING_CONFIRMED == 'true'
+    concurrency:
+      group: voxbridge-colab-runtime
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 215
+    env:
+      STEPS: ${{ github.event.label.name == 'tinyasr-train-1500' && '1500' || github.event.label.name == 'tinyasr-train-500' && '500' || '100' }}
+      PARENT: ${{ vars.TINYASR_PARENT_RUN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy httpx google-api-python-client google-auth
+      - name: One bounded TinyASR training session; no secrets sent to runtime
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_EXEC_OAUTH_JSON: ${{ secrets.COLAB_EXEC_OAUTH_JSON }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          set -euo pipefail
+          parent=()
+          if [[ "$STEPS" != 100 ]]; then parent=(--parent "$PARENT"); fi
+          python scripts/tinyasr_campaign.py --mode train --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --steps "$STEPS" "${parent[@]}" --commit "$(git rev-parse HEAD)" \
+            --output "$RUNNER_TEMP/tinyasr-train-aggregate.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tinyasr-training-aggregate
+          path: ${{ runner.temp }}/tinyasr-train-aggregate.json
+          if-no-files-found: ignore
+          retention-days: 14
+  evaluate:
+    needs: train
+    if: needs.train.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      STEPS: ${{ github.event.label.name == 'tinyasr-train-1500' && '1500' || github.event.label.name == 'tinyasr-train-500' && '500' || '100' }}
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the same pinned TinyASR native CPU runtime
+        run: |
+          set -euo pipefail
+          source="$RUNNER_TEMP/tinyasr-src"
+          git init "$source"
+          git -C "$source" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$source" config remote.origin.promisor true
+          git -C "$source" config remote.origin.partialclonefilter blob:none
+          git -C "$source" sparse-checkout set src include
+          git -C "$source" fetch --depth=1 --filter=blob:none origin c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          git -C "$source" checkout --detach FETCH_HEAD
+          test "$(git -C "$source" rev-parse HEAD)" = c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+          cargo rustc --manifest-path "$source/Cargo.toml" --release --features c-api --lib --crate-type cdylib --target-dir "$RUNNER_TEMP/tiny-build"
+          mkdir "$RUNNER_TEMP/tiny-models"
+          cd "$RUNNER_TEMP/tiny-models"
+          base=https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models
+          curl -fL --retry 3 --max-time 180 -o en-es-it-pt.tzf.gz "$base/en-es-it-pt.tzf.gz"
+          curl -fL --retry 3 --max-time 180 -o silero_vad.onnx.gz "$base/silero_vad.onnx.gz"
+          sha256sum --check <<'EOF'
+          7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20  en-es-it-pt.tzf.gz
+          4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13  silero_vad.onnx.gz
+          EOF
+          gzip -d en-es-it-pt.tzf.gz silero_vad.onnx.gz
+      - name: Install CPU scorer dependencies only (no other model training)
+        run: |
+          python -m pip install numpy httpx google-api-python-client google-auth scipy soundfile
+          sudo apt-get update -qq && sudo apt-get install -y -qq libportaudio2 libsndfile1 util-linux
+      - name: Restore private candidate and fixed development set
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          python scripts/tinyasr_campaign.py --mode prepare-eval --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --steps "$STEPS" --root "$RUNNER_TEMP/tiny-eval" --models "$RUNNER_TEMP/tiny-models" \
+            --output "$RUNNER_TEMP/tinyasr-eval-aggregate.json"
+      - name: Offline matched native evaluation; no credentials or private outputs
+        run: |
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env -i HOME="$HOME" PATH="$PATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+            HF_HUB_OFFLINE=1 "$(command -v python)" scripts/tinyasr_campaign.py --mode evaluate \
+            --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --steps "$STEPS" --root "$RUNNER_TEMP/tiny-eval" \
+            --library "$RUNNER_TEMP/tiny-build/release/libtinyasr.so" --models "$RUNNER_TEMP/tiny-models" \
+            --output "$RUNNER_TEMP/tinyasr-eval-aggregate.json"
+      - name: Store aggregate evaluation receipt privately for warm-start gate
+        env:
+          COLAB_FREE_CONFIRMED: ${{ vars.COLAB_FREE_CONFIRMED }}
+          COLAB_REAL_TRAINING_CONFIRMED: ${{ vars.COLAB_REAL_TRAINING_CONFIRMED }}
+          COLAB_STORAGE_OAUTH_JSON: ${{ secrets.COLAB_STORAGE_OAUTH_JSON }}
+        run: |
+          python scripts/tinyasr_campaign.py --mode persist-eval --run-key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --steps "$STEPS" --output "$RUNNER_TEMP/tinyasr-eval-aggregate.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tinyasr-finetune-aggregate
+          path: ${{ runner.temp }}/tinyasr-eval-aggregate.json
+          if-no-files-found: ignore
+          retention-days: 14
+  report:
+    needs: [tests, train, evaluate]
+    if: >-
+      always() && github.event.action == 'labeled' &&
+      startsWith(github.event.label.name, 'tinyasr-train-') &&
+      github.event.sender.login == github.repository_owner &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'research/small-adaptation-tuning'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: tinyasr-*-aggregate
+          merge-multiple: true
+          path: ${{ runner.temp }}/tinyasr-report
+      - uses: actions/github-script@v7
+        env:
+          TESTS: ${{ needs.tests.result }}
+          TRAIN: ${{ needs.train.result }}
+          EVAL: ${{ needs.evaluate.result }}
+        with:
+          script: |
+            const fs=require('fs'), path=require('path');
+            const dirs=path.join(process.env.RUNNER_TEMP,'tinyasr-report');
+            const read=n=>{try{return JSON.parse(fs.readFileSync(path.join(dirs,n),'utf8'))}catch{return null}};
+            const t=read('tinyasr-train-aggregate.json'), e=read('tinyasr-eval-aggregate.json');
+            const lines=['## TinyASR-only adaptation', '[Actions run](https://github.com/'+context.repo.owner+'/'+context.repo.repo+'/actions/runs/'+context.runId+')',
+              'Preflight '+process.env.TESTS+'; GPU training '+process.env.TRAIN+'; CPU evaluation '+process.env.EVAL+'.',
+              'Research only: no paid API, no release, no private audio or checkpoints published.'];
+            if(t?.private_checkpoint_readback)lines.push('Verified private checkpoint: '+t.campaign+'; '+t.steps_requested+' requested steps, '+t.training_seconds.toFixed(1)+' s; '+t.train_clips+' available training clips / '+t.train_audio_hours.toFixed(2)+' audio hours. Audio hours are corpus size, not GPU time.');
+            else lines.push('No verified completed training receipt; do not report a trained model.');
+            if(e?.repeats?.length){
+              lines.push('| Replay | Model | WER % | First final p95 ms | All text p95 ms | RTF p95 | Critical errors |','|---|---|---:|---:|---:|---:|---:|');
+              const fmt=x=>Number.isFinite(x)?x.toFixed(2):'n/a';
+              for(const r of e.repeats)for(const [model,m] of Object.entries(r.metrics))lines.push('| '+r.repeat+' | '+model+' | '+fmt(m.wer_pct)+' | '+fmt(m.p95_first_final_ms)+' | '+fmt(m.p95_all_text_ms)+' | '+fmt(m.rtf_p95)+' | '+m.critical_lexical_mismatches+' |');
+              lines.push('Strict dev gate: '+e.strict_dev_pass+'; WER target <5%: '+e.target_under_5+'. English retention and sealed test still required.');
+            }
+            await core.summary.addRaw(lines.join('\n')).write();
+            await github.rest.issues.createComment({...context.repo,issue_number:context.issue.number,body:lines.join('\n')});

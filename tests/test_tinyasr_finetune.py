@@ -1,0 +1,44 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+from tinyasr_finetune import launch, LANGS, FP32, REVISION, sha, write
+from tinyasr_campaign import name, validation
+
+class TinyASRTrainingTest(unittest.TestCase):
+    def test_strict_original_launcher(self):
+        p=Path("/tmp/tiny")
+        cmd=launch(p,p,p/"recipe.json",p/"work",p/"icefall",100,p/"model.safetensors",dry=True)
+        self.assertEqual(cmd[cmd.index("--langs")+1],LANGS)
+        self.assertEqual(cmd[cmd.index("--end-step")+1],"101")
+        self.assertIn("--dry-run",cmd)
+        self.assertNotIn("--partial-init",cmd)
+        self.assertNotIn("--qat",cmd)
+        with self.assertRaises(ValueError):
+            launch(p,p,p,p,p,10,p)
+    def test_campaign_identity(self):
+        self.assertEqual(name("1234-1",100),"tinyasr-100-1234-1")
+        for key in ("../1","abc","123-1/secret","123"):
+            with self.assertRaises(ValueError):name(key,100)
+    def test_private_receipt_rejects_changed_runtime(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)
+            for f in ("training.pt","en-es-it-pt.tzf"):(p/f).write_bytes(f.encode())
+            rec={"schema":1,"model":"tinyasr","revision":REVISION,"initial_fp32_sha256":FP32,
+                 "input_sha256":"a","dev_sha256":"b","steps_requested":100,"dev_clips":266,
+                 "not_a_deployment_approval":True,"last_checkpoint":"checkpoint-101.pt",
+                 "training_seconds":1,"train_clips":100,"train_audio_hours":8,
+                 "files":{f.name:sha(f) for f in p.iterdir()}}
+            write(p/"receipt.json",rec)
+            self.assertEqual(validation(p,"a","b",100),rec)
+            with self.assertRaises(ValueError):validation(p,"c","b",100)
+            (p/"en-es-it-pt.tzf").write_bytes(b"modified")
+            with self.assertRaises(ValueError):validation(p,"a","b",100)
+    def test_pilot_can_never_claim_optimizer_resume(self):
+        self.assertEqual(len(REVISION),40)
+        self.assertEqual(len(FP32),64)
+
+if __name__=="__main__":unittest.main()

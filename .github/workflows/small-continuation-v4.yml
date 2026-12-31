@@ -2,7 +2,8 @@ name: Small continuation v4 (private, free CPU)
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, labeled]
+    # Archived training campaign: preserve test coverage, no live label-triggered training.
+    types: [opened, synchronize, reopened]
     paths:
       - 'scripts/small_v4_research.py'
       - 'scripts/small_checkpoint_store.py'
